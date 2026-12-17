@@ -58,6 +58,9 @@ struct meta_node
 };
 
 
+// Errors found while parsing. The tool returns a non zero exit code if any, so the build stops.
+u32 g_reflection_error_count = 0;
+
 meta_node* current_meta_node; // this is the node that we will use to create the enum for all the MetaTypes later on when finished parsing.
 u32 meta_idx_counter = 0;
 
@@ -222,7 +225,8 @@ tokenizer_move_to(tokenizer *_tokenizer, enum_token_type target_token)
 	
 	if(moving)
 	{
-		fprintf(stderr, "ERROR: tried to go to %d token type but failed", target_token);
+		fprintf(stderr, "ERROR: tried to go to %d token type but failed\n", target_token);
+		g_reflection_error_count++;
 	}	
 }
 
@@ -412,8 +416,8 @@ generate_enum_type_definition(tokenizer *_tokenizer, token enum_type_token, meta
 	char default_enum_type_size [3] = "u8";
 	if(!require_token(_tokenizer, Token_Colon))
 	{
-		printf("\n");
-		printf( "Found the ENUM: \"%.*s\" without the type definition, adding u8 as default; \n", enum_type_token.text_len, enum_type_token.text);		
+		// stderr: stdout is the generated code.
+		fprintf(stderr, "Found the ENUM: \"%.*s\" without the type definition, adding u8 as default; \n", enum_type_token.text_len, enum_type_token.text);		
 		b_default_enum_size = true;
 		
 		
@@ -432,7 +436,10 @@ generate_enum_type_definition(tokenizer *_tokenizer, token enum_type_token, meta
 	
 	if(!b_default_enum_size)
 	{
-		_meta_node->size_string = enum_size_token.text;
+		// Own copy: the token points into the file buffer, which is scratch memory freed after this file.
+		_meta_node->size_string = (char*)malloc(enum_size_token.text_len + 1);
+		memcpy(_meta_node->size_string, enum_size_token.text, enum_size_token.text_len);
+		_meta_node->size_string[enum_size_token.text_len] = 0;
 		_meta_node->size_string_len = enum_size_token.text_len;
 	}
 	
@@ -586,9 +593,16 @@ global_f void
 parse_reflected(tokenizer *_tokenizer)
 
 {
-	if(require_token(_tokenizer, Token_OpenParen) &&
-	   !require_token(_tokenizer, Token_Point)) 	// Check if we are trying to parse the definition of the void Macros for reflection MY_STRUCT(...), MY_CLASS(...), MY_ENUM(...)
+	// The next token is only looked at, not consumed: consuming it ate the ')' of MY_ENUM() and the first
+	// parameter of MY_STRUCT(CustomPrinter). A '.' means this is the macro definition MY_STRUCT(...) itself.
+	tokenizer peek = *_tokenizer;
+	bool b_open_paren = (get_token(&peek).type == Token_OpenParen);
+	bool b_macro_definition = (get_token(&peek).type == Token_Point);
+	
+	if(b_open_paren && !b_macro_definition)
 	{
+		get_token(_tokenizer); // the '('
+
 		u32 flags = 0;
 		parse_reflection_params(_tokenizer, &flags);
 		
@@ -605,7 +619,8 @@ parse_reflected(tokenizer *_tokenizer)
 		}
 		else
 		{			
-			fprintf(stderr, "ERROR: Reflection is only supported for struct \n.");
+			fprintf(stderr, "ERROR: Reflection is only supported for struct and enum.\n");
+			g_reflection_error_count++;
 		}
 		
 	}
@@ -909,7 +924,14 @@ generate_member_definition_for_reflected()
 			node->next = first_node;
 			first_node = node;						
 		}				
+		node_idx->member = first_node;
 		
+		// A type with no reflected members gets no table: an empty array does not compile in C++.
+		// Its type definition then uses 0 members (see generate_type_definition_for_reflected).
+		if(!first_node)
+		{
+			continue;
+		}
 		
 		printf("const member_definition members_of_%s[] = \n", node_idx->name);
 		printf("{\n");
@@ -986,8 +1008,16 @@ generate_type_definition_for_reflected()
 		// TODO: Flags for determine if the calss is a struct, class, or enum.
 		// Flags...
 		
-		printf("members_of_%s, \n", idx->name);
-		printf("ArrayCount(members_of_%s), \n", idx->name);
+		if(idx->member)
+		{
+			printf("members_of_%s, \n", idx->name);
+			printf("ArrayCount(members_of_%s), \n", idx->name);
+		}
+		else
+		{
+			printf("0, \n");
+			printf("0, \n");
+		}
 		
 		char flags_string[256];
 		get_type_flags_string(idx->flags, flags_string);
@@ -1054,7 +1084,7 @@ gather_metadata_for_reflected(char *file)
 	
 	if(file_buffer.size == 0)
 	{
-		printf("Failed to load the file \n");
+		fprintf(stderr, "Failed to load the file %s\n", file);
 		return 1;
 	}
 	
