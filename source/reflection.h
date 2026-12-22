@@ -36,6 +36,7 @@ struct member_node
 	char* name;
 	u32 name_len;
 	u32 flags;
+	char* count_name; // MY_PROPERTY(count=line_count): the member of its struct with how many it points to; 0 if none
 	
 	member_node *next;
 };
@@ -77,6 +78,8 @@ global const flag_name MemberFlagNames[] =
 	{ MemberFlag_IsPointer, "MemberFlag_IsPointer" },
 	{ MemberFlag_IsEnum, "MemberFlag_IsEnum" },
 	{ MemberFlag_IsEnumField, "MemberFlag_IsEnumField" },
+	{ MemberFlag_HasCount, "MemberFlag_HasCount" },
+	{ MemberFlag_IsCount, "MemberFlag_IsCount" },
 };
 
 global flag_name TypeFlagNames[] = 
@@ -103,6 +106,7 @@ enum enum_token_type
 	Token_CloseBracket,
 	Token_OpenBraces,
 	Token_CloseBraces,
+	Token_Equals,
 	
 	Token_String,
 	Token_Identifier,
@@ -231,25 +235,61 @@ tokenizer_move_to(tokenizer *_tokenizer, enum_token_type target_token)
 }
 
 
-internal_f void
-parse_member_params(tokenizer *tokenizer, u32 *member_flags)
+/** The value of count in MY_PROPERTY(count=line_count): "= <identifier>", copied. 0 (and an error) if it is not that. */
+internal_f char*
+parse_member_count_param(tokenizer *_tokenizer, char *struct_name)
 {
+	// "count" was read: an '=' and the name of a member have to follow.
+	token equals_token = get_token(_tokenizer);
+	token name_token = get_token(_tokenizer);
+	if((equals_token.type != Token_Equals) || (name_token.type != Token_Identifier))
+	{
+		fprintf(stderr, "ERROR: %s: MY_PROPERTY(count=...) needs the name of a member after the '='\n", struct_name);
+		g_reflection_error_count++;
+		return 0;
+	}
+
+	// Its own copy: the token points into the file's text.
+	char *count_name = (char*)malloc(name_token.text_len + 1);
+	snprintf(count_name, name_token.text_len + 1, "%.*s", name_token.text_len, name_token.text);
+	return count_name;
+}
+
+/** What MY_PROPERTY( ... ) says about its member, up to its ')': "enum" (a flag), "count=<member>" (a list), separated by commas. */
+internal_f void
+parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags, char **count_name)
+{
+	*count_name = 0;
 	for(;;)
 	{
-		token this_token = get_token(tokenizer);
+		token this_token = get_token(_tokenizer);
+
+		// The end of the parameters.
 		if((this_token.type == Token_CloseParen)
 		   || (this_token.type == Token_EndOfStream))
 		{
 			break;
 		}
-		else if(this_token.type == Token_Identifier)
+
+		// The '(' and the commas between parameters say nothing.
+		if(this_token.type != Token_Identifier)
 		{
-			// params parsing here
-			if(token_equals(this_token, "enum"))
-			{
-				(*member_flags) |= MemberFlag_IsEnum;
-			}
-			
+			continue;
+		}
+
+		// Each parameter by its name; one the tool does not know is an error, not something silently ignored.
+		if(token_equals(this_token, "enum"))
+		{
+			(*member_flags) |= MemberFlag_IsEnum;
+		}
+		else if(token_equals(this_token, "count"))
+		{
+			*count_name = parse_member_count_param(_tokenizer, struct_name);
+		}
+		else
+		{
+			fprintf(stderr, "ERROR: %s: unknown MY_PROPERTY parameter \"%.*s\"\n", struct_name, this_token.text_len, this_token.text);
+			g_reflection_error_count++;
 		}
 	}
 }
@@ -273,9 +313,10 @@ get_member_flags_string(u32 flags, char *buffer)
 	{
 		if(flags & MemberFlagNames[i].flag)
 		{
-			if(at != buffer)
+			// Something written already: a bitwise or before the next one.
+			if(buffer[0] != 0)
 			{
-				strcat(at, " || ");
+				strcat(at, " | ");
 			}
 			
 			strcat(at, MemberFlagNames[i].name);
@@ -295,9 +336,10 @@ get_type_flags_string(u32 flags, char* buffer)
 	{
 		if(flags & TypeFlagNames[i].flag)
 		{
-			if(at != buffer)
+			// Something written already: a bitwise or before the next one.
+			if(buffer[0] != 0)
 			{
-				strcat(at, " || ");
+				strcat(at, " | ");
 			}
 			
 			strcat(at, TypeFlagNames[i].name);
@@ -330,7 +372,8 @@ generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta
 			{
 				// getting the token type token in here.
 				u32 member_flags = 0;
-				parse_member_params(_tokenizer, &member_flags);
+				char *count_name = 0;
+				parse_member_params(_tokenizer, _struct_meta ? _struct_meta->name : (char*)"?", &member_flags, &count_name);
 				
 				token member_type_token = get_token(_tokenizer);
 				
@@ -373,7 +416,8 @@ generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta
 							this_member->type = (char*)malloc(member_type_token.text_len + 1);
 							snprintf(this_member->type, member_type_token.text_len + 1, "%s", member_type_token.text);
 							
-							this_member->flags = member_flags;							
+							this_member->flags = member_flags;
+							this_member->count_name = count_name;
 							
 							if(_struct_meta)
 							{
@@ -473,6 +517,7 @@ generate_enum_type_definition(tokenizer *_tokenizer, token enum_type_token, meta
 					// name cpy
 					member_node *this_member = (member_node*)malloc(sizeof(member_node));
 					this_member->next = 0;
+					this_member->count_name = 0;
 					this_member->name = (char*)malloc(this_token.text_len + 1);
 					snprintf(this_member->name, this_token.text_len + 1, "%s", this_token.text);
 					
@@ -548,6 +593,65 @@ parse_enum(tokenizer *this_tokenizer)
 
 
 // TODO: in the future we will set this to be serializable only the MY_PROPERTY() fields
+/** The reflected member of this struct called name; 0 if it has none. */
+internal_f member_node*
+find_struct_member(meta_node *struct_meta, char *name)
+{
+	for(member_node *member = struct_meta->member;
+		member;
+		member = member->next)
+	{
+		if(strcmp(member->name, name) == 0)
+		{
+			return member;
+		}
+	}
+	return 0;
+}
+
+/** Once a struct is read: each MY_PROPERTY(count=...) is a pointer and names a reflected u32 of the same struct. The pointer gets
+ * MemberFlag_HasCount and its count MemberFlag_IsCount; anything else is an error (the build stops). */
+internal_f void
+check_member_counts(meta_node *struct_meta)
+{
+	for(member_node *member = struct_meta->member;
+		member;
+		member = member->next)
+	{
+		if(!member->count_name)
+		{
+			continue;
+		}
+
+		// Only a pointer can point to several.
+		if(!(member->flags & MemberFlag_IsPointer))
+		{
+			fprintf(stderr, "ERROR: %s::%s has count=%s but is not a pointer\n", struct_meta->name, member->name, member->count_name);
+			g_reflection_error_count++;
+			continue;
+		}
+
+		// Its count: a reflected u32 of this struct, not a pointer itself.
+		member_node *count = find_struct_member(struct_meta, member->count_name);
+		if(!count)
+		{
+			fprintf(stderr, "ERROR: %s::%s: count=%s is not a reflected member of %s\n", struct_meta->name, member->name,
+			        member->count_name, struct_meta->name);
+			g_reflection_error_count++;
+			continue;
+		}
+		if((strcmp(count->type, "u32") != 0) || (count->flags & MemberFlag_IsPointer))
+		{
+			fprintf(stderr, "ERROR: %s::%s: its count, %s, has to be a u32\n", struct_meta->name, member->name, member->count_name);
+			g_reflection_error_count++;
+			continue;
+		}
+
+		member->flags |= MemberFlag_HasCount;
+		count->flags |= MemberFlag_IsCount;
+	}
+}
+
 internal_f void
 parse_struct(tokenizer *_tokenizer, u32 type_flags)
 {
@@ -581,7 +685,7 @@ parse_struct(tokenizer *_tokenizer, u32 type_flags)
 	{
 		// generating the member definitio and the type definition for this struct
 		generate_member_definition(_tokenizer, struct_type_token, current_meta_node);
-		//generate_type_definition(_tokenizer, struct_type_token);
+		check_member_counts(current_meta_node);
 	}
 }
 
@@ -741,6 +845,7 @@ get_token(tokenizer *_tokenizer)
 		case ';':{ result.type = Token_Semicolon; }break;
 		case ',':{ result.type = Token_Coma; }break;
 		case '.':{ result.type = Token_Point; }break;
+		case '=':{ result.type = Token_Equals; }break;
 		
 		
 		case '"':
@@ -948,17 +1053,28 @@ generate_member_definition_for_reflected()
 			
 			if(member_has_flag(member_idx, MemberFlag_IsEnumField))
 			{
-				
-				printf("{\"%s\", MetaType_%s, %i, %s}, \n",
+				// An enum's field: its value goes where a member's offset would.
+				printf("{\"%s\", MetaType_%s, %i, %s, 0}, \n",
 					   member_idx->name,
 					   member_idx->type,
 					   member_node_idx,
 					   member_flags_string[0] != 0 ? member_flags_string : "0");
 			}
-			else				
+			else if(member_has_flag(member_idx, MemberFlag_HasCount))
 			{
-				
-				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s}, \n",
+				// A list: also where its count is, by the compiler (a count that is not there does not compile).
+				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, OFFSET_OF(%s, %s)}, \n",
+					   member_idx->name,
+					   member_idx->type,
+					   node_idx->name,
+					   member_idx->name,
+					   member_flags_string,
+					   node_idx->name,
+					   member_idx->count_name);
+			}
+			else
+			{
+				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, 0}, \n",
 					   member_idx->name,
 					   member_idx->type,
 					   node_idx->name,
