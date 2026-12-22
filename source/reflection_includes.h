@@ -17,7 +17,7 @@ struct member_definition
 	u32 meta_type;    // a pointer's is the type it points to
 	u32 offset;
 	u32 flags;        // member_flag
-	u32 count_offset; // MemberFlag_HasCount: where the u32 with how many it points to is (MY_PROPERTY(count=line_count)); 0 if none
+	u32 count_offset; // only with MemberFlag_HasCount: where the u32 with how many it points to is (MY_PROPERTY(count=line_count))
 };
 
 typedef void (*printer_fn)(char*, void*);

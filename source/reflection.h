@@ -592,7 +592,6 @@ parse_enum(tokenizer *this_tokenizer)
 
 
 
-// TODO: in the future we will set this to be serializable only the MY_PROPERTY() fields
 /** The reflected member of this struct called name; 0 if it has none. */
 internal_f member_node*
 find_struct_member(meta_node *struct_meta, char *name)
@@ -647,11 +646,21 @@ check_member_counts(meta_node *struct_meta)
 			continue;
 		}
 
+		// Its own: two lists with one count would read and write each other's length.
+		if(count->flags & MemberFlag_IsCount)
+		{
+			fprintf(stderr, "ERROR: %s::%s: its count, %s, is the count of another list too\n", struct_meta->name, member->name,
+			        member->count_name);
+			g_reflection_error_count++;
+			continue;
+		}
+
 		member->flags |= MemberFlag_HasCount;
 		count->flags |= MemberFlag_IsCount;
 	}
 }
 
+// TODO: in the future we will set this to be serializable only the MY_PROPERTY() fields
 internal_f void
 parse_struct(tokenizer *_tokenizer, u32 type_flags)
 {
