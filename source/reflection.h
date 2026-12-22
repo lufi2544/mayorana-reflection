@@ -41,11 +41,30 @@ struct member_node
 	member_node *next;
 };
 
+/* What MY_STRUCT(Component=Health) / MY_STRUCT(DataAsset=Dialog) declares: a type of the engine or of a game, numbered and named in the
+ * header of types (-t) and its row in the reflection. */
+enum enum_declared_kind
+{
+	DeclaredKind_None,
+	DeclaredKind_Component, // data in an actor
+	DeclaredKind_DataAsset, // data in its own file (a game's only)
+};
+
+/* Whose types the header of types (-t) writes: their names and numbers. */
+enum enum_declared_side
+{
+	DeclaredSide_None,   // no -t: a declared type is an error
+	DeclaredSide_Engine, // its components: ComponentType_<Name> from 1, component_<Name>_t, k_component_types_reflected
+	DeclaredSide_Game,   // its types: GameType_<Name> from GAME_TYPE_FIRST, game_component_<Name>_t / asset_<Name>_t, k_game_types
+};
+
 /// linked list to generate the ClassMeta_enum
 struct meta_node
 {
 	char* name;
 	member_node *member;
+	u32 declared_kind;   // enum_declared_kind
+	char *declared_name; // its word in the files ("Health"); 0 if it declares nothing
 	
 	meta_node* next;
 	meta_node* prev;
@@ -190,24 +209,63 @@ require_token(tokenizer *_tokenizer, enum_token_type _type)
 }
 
 
+/** What MY_STRUCT( ... ) says, up to its ')': "CustomPrinter" (a flag), "Component=<Name>" or "DataAsset=<Name>" (the type it declares),
+ * separated by commas. The struct's name is not read yet: the errors say the parameter. */
 internal_f void
-parse_reflection_params(tokenizer *_tokenizer, u32 *flags)
+parse_reflection_params(tokenizer *_tokenizer, u32 *flags, u32 *declared_kind, char **declared_name)
 {
+	*declared_kind = DeclaredKind_None;
+	*declared_name = 0;
 	for(;;)
 	{
-		// TODO Nothing for now here in the params
+		// The end of the parameters; the commas between them say nothing.
 		token this_token = get_token(_tokenizer);
 		if((this_token.type == Token_CloseParen)
 		   || (this_token.type == Token_EndOfStream))
 		{
 			break;
 		}
-		else if(this_token.type == Token_Identifier)
+		if(this_token.type != Token_Identifier)
 		{
-			if(token_equals(this_token, "CustomPrinter"))
+			continue;
+		}
+
+		// Each parameter by its name; one the tool does not know is an error, not something silently ignored.
+		u32 kind = token_equals(this_token, "Component") ? DeclaredKind_Component :
+		           token_equals(this_token, "DataAsset") ? DeclaredKind_DataAsset : DeclaredKind_None;
+		if(token_equals(this_token, "CustomPrinter"))
+		{
+			(*flags) |= TypeFlag_HasCustomPrinter;
+		}
+		else if(kind != DeclaredKind_None)
+		{
+			// "=<Name>": the word in the files, copied (the token points into the file's text). One type per struct. Only looked at
+			// until it is right: a missing name does not eat the ')' and the struct after it.
+			tokenizer peek = *_tokenizer;
+			token equals_token = get_token(&peek);
+			token name_token = get_token(&peek);
+			if((equals_token.type != Token_Equals) || (name_token.type != Token_Identifier))
 			{
-				(*flags) |= TypeFlag_HasCustomPrinter;
+				fprintf(stderr, "ERROR: MY_STRUCT(%.*s=...) needs the name of the type after the '='\n", this_token.text_len, this_token.text);
+				g_reflection_error_count++;
+				continue;
 			}
+			*_tokenizer = peek;
+			if(*declared_kind != DeclaredKind_None)
+			{
+				fprintf(stderr, "ERROR: MY_STRUCT(...) declares two types (%s and %.*s): one per struct\n", *declared_name,
+				        name_token.text_len, name_token.text);
+				g_reflection_error_count++;
+				continue;
+			}
+			*declared_kind = kind;
+			*declared_name = (char*)malloc(name_token.text_len + 1);
+			snprintf(*declared_name, name_token.text_len + 1, "%.*s", name_token.text_len, name_token.text);
+		}
+		else
+		{
+			fprintf(stderr, "ERROR: unknown MY_STRUCT parameter \"%.*s\"\n", this_token.text_len, this_token.text);
+			g_reflection_error_count++;
 		}
 	}
 }
@@ -662,7 +720,7 @@ check_member_counts(meta_node *struct_meta)
 
 // TODO: in the future we will set this to be serializable only the MY_PROPERTY() fields
 internal_f void
-parse_struct(tokenizer *_tokenizer, u32 type_flags)
+parse_struct(tokenizer *_tokenizer, u32 type_flags, u32 declared_kind, char *declared_name)
 {
 	token struct_type_token = get_token(_tokenizer);
 	
@@ -679,6 +737,20 @@ parse_struct(tokenizer *_tokenizer, u32 type_flags)
 	new_meta_node->name[struct_type_token.text_len] = 0;
 	
 	new_meta_node->flags |= TypeFlag_IsStruct;
+	new_meta_node->declared_kind = declared_kind;
+	new_meta_node->declared_name = declared_name;
+
+	// The type it declares: a word no other struct took.
+	for(meta_node *other = current_meta_node;
+		declared_name && other;
+		other = other->prev)
+	{
+		if(other->declared_name && (strcmp(other->declared_name, declared_name) == 0))
+		{
+			fprintf(stderr, "ERROR: %s and %s both declare the type %s\n", other->name, new_meta_node->name, declared_name);
+			g_reflection_error_count++;
+		}
+	}
 	
 	if(!current_meta_node)
 	{
@@ -717,17 +789,24 @@ parse_reflected(tokenizer *_tokenizer)
 		get_token(_tokenizer); // the '('
 
 		u32 flags = 0;
-		parse_reflection_params(_tokenizer, &flags);
+		u32 declared_kind = DeclaredKind_None;
+		char *declared_name = 0;
+		parse_reflection_params(_tokenizer, &flags, &declared_kind, &declared_name);
 		
 		token type_token = get_token(_tokenizer);
 		
 		if(token_equals(type_token, "struct"))
 		{
-			parse_struct(_tokenizer, flags);
+			parse_struct(_tokenizer, flags, declared_kind, declared_name);
 			
 		}
 		else if(token_equals(type_token, "enum"))
 		{
+			if(declared_kind != DeclaredKind_None)
+			{
+				fprintf(stderr, "ERROR: an enum cannot declare a type (%s): only a struct\n", declared_name);
+				g_reflection_error_count++;
+			}
 			parse_enum(_tokenizer);
 		}
 		else
@@ -1248,4 +1327,153 @@ gather_metadata_for_reflected(char *file)
 	
 	
 	return 0;
+}
+
+
+/////////////
+/// The declared types (MY_STRUCT(Component=Health), MY_STRUCT(DataAsset=Dialog)): the header of types (-t) and their rows
+
+/** The first node parsed: the list is built backwards. */
+internal_f meta_node*
+first_parsed_meta_node()
+{
+	meta_node *first = current_meta_node;
+	while(first && first->prev)
+	{
+		first = first->prev;
+	}
+	return first;
+}
+
+/** What the side allows: no -t declares nothing, an engine declares only components. Errors to stderr; the count of them. */
+internal_f u32
+check_declared_types(u32 side)
+{
+	u32 error_count = 0;
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind == DeclaredKind_None)
+		{
+			continue;
+		}
+		if(side == DeclaredSide_None)
+		{
+			fprintf(stderr, "ERROR: %s declares the type %s, but the tool was not asked for a header of types (-t)\n", node->name,
+			        node->declared_name);
+			++error_count;
+		}
+		else if((side == DeclaredSide_Engine) && (node->declared_kind != DeclaredKind_Component))
+		{
+			fprintf(stderr, "ERROR: %s declares the Data Asset %s: only a game declares Data Assets\n", node->name, node->declared_name);
+			++error_count;
+		}
+	}
+	return error_count;
+}
+
+/** The header of types, to stdout: only what does not need the structs (their numbers, their names for the macros), so it can be
+ * included before them. */
+internal_f void
+generate_declared_types_header(u32 side)
+{
+	printf("/* GENERATED by mayorana-reflection (-t). Do not edit: it is rebuilt on every build. */\n\n");
+
+	// Their numbers, in the order they were parsed.
+	b32 b_engine = (side == DeclaredSide_Engine);
+	printf(b_engine ? "enum enum_component_type\n{\n\tComponentType_None,\n" : "enum enum_game_type\n{\n");
+	b32 b_first = true;
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind == DeclaredKind_None)
+		{
+			continue;
+		}
+		if(b_engine)
+		{
+			printf("\tComponentType_%s,\n", node->declared_name);
+		}
+		else
+		{
+			printf(b_first ? "\tGameType_%s = GAME_TYPE_FIRST,\n" : "\tGameType_%s,\n", node->declared_name);
+		}
+		b_first = false;
+	}
+	if(b_engine)
+	{
+		printf("\n\tComponentType_Num\n};\n");
+		printf("static_assert(ComponentType_Num <= GAME_TYPE_FIRST, \"The engine's components reach the game's numbers\");\n\n");
+	}
+	else
+	{
+		printf("\n\tGameType_End\n};\n");
+		printf("static_assert(GameType_End - GAME_TYPE_FIRST <= GAME_TYPES_MAX, \"Too many game types\");\n\n");
+	}
+
+	// Each struct by the name of its type: what the macros that find a component or get an asset cast to.
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind == DeclaredKind_None)
+		{
+			continue;
+		}
+		char *prefix = b_engine ? (char*)"component_" :
+		               (node->declared_kind == DeclaredKind_Component) ? (char*)"game_component_" : (char*)"asset_";
+		printf("struct %s;\ntypedef %s %s%s_t;\n", node->name, node->name, prefix, node->declared_name);
+	}
+}
+
+/** Their rows, to stdout, at the end of the reflection (after the MetaType_ and the structs). */
+internal_f void
+generate_declared_types_table(u32 side)
+{
+	printf("\n");
+	if(side == DeclaredSide_Engine)
+	{
+		// The engine's components: number, word, struct, size; what reflection does not know (their callbacks) the engine adds.
+		printf("static const component_type_desc_t k_component_types_reflected[] =\n{\n");
+		printf("\t{ ComponentType_None, \"None\", MetaType_none, 0 },\n");
+		for(meta_node *node = first_parsed_meta_node();
+			node;
+			node = node->next)
+		{
+			if(node->declared_kind != DeclaredKind_None)
+			{
+				printf("\t{ ComponentType_%s, \"%s\", MetaType_%s, sizeof(%s) },\n", node->declared_name, node->declared_name, node->name,
+				       node->name);
+			}
+		}
+		printf("};\n");
+		printf("static_assert((ArrayCount(k_component_types_reflected)) == ComponentType_Num, \"One row per component type\");\n");
+		for(meta_node *node = first_parsed_meta_node();
+			node;
+			node = node->next)
+		{
+			if(node->declared_kind != DeclaredKind_None)
+			{
+				printf("static_assert(sizeof(%s) <= MAX_COMPONENT_SIZE, \"%s does not fit in a component slot\");\n", node->name, node->name);
+			}
+		}
+		return;
+	}
+
+	// A game's types: kind, number, word, struct (game_type_desc_t, game_api.h).
+	printf("static const game_type_desc_t k_game_types[] =\n{\n");
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind != DeclaredKind_None)
+		{
+			char *kind = (node->declared_kind == DeclaredKind_Component) ? (char*)"GameTypeKind_Component" : (char*)"GameTypeKind_DataAsset";
+			printf("\t{ %s, GameType_%s, \"%s\", MetaType_%s },\n", kind, node->declared_name, node->declared_name, node->name);
+		}
+	}
+	printf("};\n");
+	printf("static_assert((ArrayCount(k_game_types)) == GameType_End - GAME_TYPE_FIRST, \"One row per game type\");\n");
 }

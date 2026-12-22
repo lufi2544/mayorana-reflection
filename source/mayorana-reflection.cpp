@@ -5,16 +5,18 @@
 // Reflection files
 #include "reflection.h"
 
-/* Usage: mayorana-reflection -o <output.h> <header1.h> [header2.h ...]
+/* Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] <header1.h> [header2.h ...]
  *
  * Parses the headers for MY_STRUCT / MY_ENUM / MY_PROPERTY and writes the generated metadata (meta_type enum,
  * member and type definitions, all_type_definitions table) to the output file.
+ * With -t, the types the structs declare (MY_STRUCT(Component=Health), MY_STRUCT(DataAsset=Dialog)): their enum and names in types.h, and
+ * their rows at the end of the output; engine or game says whose (their names and numbers). Without it, declaring a type is an error.
  * Diagnostics go to stderr. Returns non zero on any error, so a build script can stop. */
 
 internal_f void
 print_usage()
 {
-	fprintf(stderr, "Usage: mayorana-reflection -o <output.h> <header1.h> [header2.h ...]\n");
+	fprintf(stderr, "Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] <header1.h> [header2.h ...]\n");
 }
 
 int main(int arg_num, char** args)
@@ -22,6 +24,8 @@ int main(int arg_num, char** args)
 	mayorana_init();
 	
 	char *output_path = 0;
+	char *types_path = 0;
+	u32 declared_side = DeclaredSide_None;
 	u32 first_input = 0;
 	for(int idx = 1;
 		idx < arg_num;
@@ -31,6 +35,19 @@ int main(int arg_num, char** args)
 		{
 			output_path = args[idx + 1];
 			++idx;
+		}
+		else if((strcmp(args[idx], "-t") == 0) && (idx + 2 < arg_num))
+		{
+			// The header of types and whose they are.
+			types_path = args[idx + 1];
+			declared_side = (strcmp(args[idx + 2], "engine") == 0) ? DeclaredSide_Engine :
+			                (strcmp(args[idx + 2], "game") == 0) ? DeclaredSide_Game : DeclaredSide_None;
+			if(declared_side == DeclaredSide_None)
+			{
+				print_usage();
+				return 1;
+			}
+			idx += 2;
 		}
 		else
 		{
@@ -66,6 +83,7 @@ int main(int arg_num, char** args)
 		}
 	}
 	
+	g_reflection_error_count += check_declared_types(declared_side);
 	if(g_reflection_error_count > 0)
 	{
 		fprintf(stderr, "ERROR: %u reflection errors, nothing generated\n", g_reflection_error_count);
@@ -87,6 +105,18 @@ int main(int arg_num, char** args)
 	generate_member_definition_for_reflected();
 	generate_type_definition_for_reflected();
 	generate_type_definition_table();
+	if(types_path)
+	{
+		generate_declared_types_table(declared_side);
+
+		// Then the header of types, in its own file.
+		if(!freopen(types_path, "w", stdout))
+		{
+			fprintf(stderr, "ERROR: could not open %s for writing\n", types_path);
+			return 1;
+		}
+		generate_declared_types_header(declared_side);
+	}
 	
 	fclose(stdout);
 	return 0;
