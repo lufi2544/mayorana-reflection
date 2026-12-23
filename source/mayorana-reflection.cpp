@@ -5,18 +5,20 @@
 // Reflection files
 #include "reflection.h"
 
-/* Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] <header1.h> [header2.h ...]
+/* Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] <header1.h> [header2.h ...]
  *
  * Parses the headers for MY_STRUCT / MY_ENUM / MY_PROPERTY and writes the generated metadata (meta_type enum,
  * member and type definitions, all_type_definitions table) to the output file.
  * With -t, the types the structs declare (MY_STRUCT(Component=Health), MY_STRUCT(DataAsset=Dialog)): their enum and names in types.h, and
  * their rows at the end of the output; engine or game says whose (their names and numbers). Without it, declaring a type is an error.
+ * With -s, the file of sizes ("sizes { UNIT_CARDS_MAX 8 }"): a #define per size in sizes.h, and every MY_PROPERTY(ConfigSize) array has to
+ * name one of them.
  * Diagnostics go to stderr. Returns non zero on any error, so a build script can stop. */
 
 internal_f void
 print_usage()
 {
-	fprintf(stderr, "Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] <header1.h> [header2.h ...]\n");
+	fprintf(stderr, "Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] <header1.h> [header2.h ...]\n");
 }
 
 int main(int arg_num, char** args)
@@ -25,6 +27,8 @@ int main(int arg_num, char** args)
 	
 	char *output_path = 0;
 	char *types_path = 0;
+	char *sizes_path = 0;
+	char *sizes_output_path = 0;
 	u32 declared_side = DeclaredSide_None;
 	u32 first_input = 0;
 	for(int idx = 1;
@@ -47,6 +51,13 @@ int main(int arg_num, char** args)
 				print_usage();
 				return 1;
 			}
+			idx += 2;
+		}
+		else if((strcmp(args[idx], "-s") == 0) && (idx + 2 < arg_num))
+		{
+			// The file of sizes and the header it becomes.
+			sizes_path = args[idx + 1];
+			sizes_output_path = args[idx + 2];
 			idx += 2;
 		}
 		else
@@ -84,6 +95,11 @@ int main(int arg_num, char** args)
 	}
 	
 	g_reflection_error_count += check_declared_types(declared_side);
+	if(sizes_path)
+	{
+		g_reflection_error_count += read_config_sizes(sizes_path);
+	}
+	g_reflection_error_count += check_config_sizes(sizes_path != 0, sizes_path);
 	if(g_reflection_error_count > 0)
 	{
 		fprintf(stderr, "ERROR: %u reflection errors, nothing generated\n", g_reflection_error_count);
@@ -116,6 +132,16 @@ int main(int arg_num, char** args)
 			return 1;
 		}
 		generate_declared_types_header(declared_side);
+	}
+	if(sizes_path)
+	{
+		// And the header of sizes, in its own file.
+		if(!freopen(sizes_output_path, "w", stdout))
+		{
+			fprintf(stderr, "ERROR: could not open %s for writing\n", sizes_output_path);
+			return 1;
+		}
+		generate_config_sizes_header(sizes_path);
 	}
 	
 	fclose(stdout);

@@ -36,7 +36,8 @@ struct member_node
 	char* name;
 	u32 name_len;
 	u32 flags;
-	char* count_name; // MY_PROPERTY(count=line_count): the member of its struct with how many it points to; 0 if none
+	char* array_size; // a fixed array (cards[UNIT_CARDS_MAX]): what is between its brackets; 0 if it is not one
+	bool b_config_size; // MY_PROPERTY(ConfigSize): array_size is a name of the file of sizes (-s), which the tool defines
 	
 	member_node *next;
 };
@@ -97,8 +98,7 @@ global const flag_name MemberFlagNames[] =
 	{ MemberFlag_IsPointer, "MemberFlag_IsPointer" },
 	{ MemberFlag_IsEnum, "MemberFlag_IsEnum" },
 	{ MemberFlag_IsEnumField, "MemberFlag_IsEnumField" },
-	{ MemberFlag_HasCount, "MemberFlag_HasCount" },
-	{ MemberFlag_IsCount, "MemberFlag_IsCount" },
+	{ MemberFlag_IsArray, "MemberFlag_IsArray" },
 };
 
 global flag_name TypeFlagNames[] = 
@@ -293,31 +293,12 @@ tokenizer_move_to(tokenizer *_tokenizer, enum_token_type target_token)
 }
 
 
-/** The value of count in MY_PROPERTY(count=line_count): "= <identifier>", copied. 0 (and an error) if it is not that. */
-internal_f char*
-parse_member_count_param(tokenizer *_tokenizer, char *struct_name)
-{
-	// "count" was read: an '=' and the name of a member have to follow.
-	token equals_token = get_token(_tokenizer);
-	token name_token = get_token(_tokenizer);
-	if((equals_token.type != Token_Equals) || (name_token.type != Token_Identifier))
-	{
-		fprintf(stderr, "ERROR: %s: MY_PROPERTY(count=...) needs the name of a member after the '='\n", struct_name);
-		g_reflection_error_count++;
-		return 0;
-	}
-
-	// Its own copy: the token points into the file's text.
-	char *count_name = (char*)malloc(name_token.text_len + 1);
-	snprintf(count_name, name_token.text_len + 1, "%.*s", name_token.text_len, name_token.text);
-	return count_name;
-}
-
-/** What MY_PROPERTY( ... ) says about its member, up to its ')': "enum" (a flag), "count=<member>" (a list), separated by commas. */
+/** What MY_PROPERTY( ... ) says about its member, up to its ')': "enum" (a flag), "ConfigSize" (its array's size is in the file of
+ * sizes), separated by commas. */
 internal_f void
-parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags, char **count_name)
+parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags, bool *b_config_size)
 {
-	*count_name = 0;
+	*b_config_size = false;
 	for(;;)
 	{
 		token this_token = get_token(_tokenizer);
@@ -340,9 +321,9 @@ parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags,
 		{
 			(*member_flags) |= MemberFlag_IsEnum;
 		}
-		else if(token_equals(this_token, "count"))
+		else if(token_equals(this_token, "ConfigSize"))
 		{
-			*count_name = parse_member_count_param(_tokenizer, struct_name);
+			*b_config_size = true;
 		}
 		else
 		{
@@ -413,6 +394,90 @@ member_has_flag(member_node *node, member_flag flag)
 
 
 // TODO: Change this to Parsing or somethig
+/** After a member's name: "[<size>]" if it is a fixed array. Its size as written (a number or a name), copied; 0 if it is not an array.
+ * Read as text up to the ']': the tokenizer has no numbers. Errors: "[]", an array of arrays. */
+internal_f char*
+parse_member_array_size(tokenizer *_tokenizer, char *struct_name, char *member_name)
+{
+	tokenizer peek = *_tokenizer;
+	if(get_token(&peek).type != Token_OpenBracket)
+	{
+		return 0;
+	}
+
+	// What is between the brackets, without its spaces.
+	char *at = peek.at;
+	while(*at && (*at != ']'))
+	{
+		++at;
+	}
+	char *begin = peek.at;
+	char *end = at;
+	while((begin < end) && ((*begin == ' ') || (*begin == '\t')))
+	{
+		++begin;
+	}
+	while((end > begin) && ((end[-1] == ' ') || (end[-1] == '\t')))
+	{
+		--end;
+	}
+	if(*at != ']')
+	{
+		fprintf(stderr, "ERROR: %s::%s: its '[' has no ']'\n", struct_name, member_name);
+		g_reflection_error_count++;
+		return 0;
+	}
+	_tokenizer->at = at + 1;
+	if(begin == end)
+	{
+		fprintf(stderr, "ERROR: %s::%s[]: an array needs its size between the brackets\n", struct_name, member_name);
+		g_reflection_error_count++;
+		return 0;
+	}
+
+	// One dimension: an array of arrays is a struct with an array inside.
+	tokenizer after = *_tokenizer;
+	if(get_token(&after).type == Token_OpenBracket)
+	{
+		fprintf(stderr, "ERROR: %s::%s: an array of arrays cannot be reflected (an array of a struct with an array inside can)\n",
+		        struct_name, member_name);
+		g_reflection_error_count++;
+	}
+
+	u32 length = (u32)(end - begin);
+	char *array_size = (char*)malloc(length + 1);
+	snprintf(array_size, length + 1, "%.*s", length, begin);
+	return array_size;
+}
+
+/** What a reflected array may be: of values (not of pointers), not a list, and ConfigSize only with a name between its brackets. */
+internal_f void
+check_member_array(char *struct_name, member_node *member)
+{
+	if(member->b_config_size && !member->array_size)
+	{
+		fprintf(stderr, "ERROR: %s::%s: ConfigSize is for an array\n", struct_name, member->name);
+		g_reflection_error_count++;
+	}
+	if(!member->array_size)
+	{
+		return;
+	}
+	if(member->flags & MemberFlag_IsPointer)
+	{
+		fprintf(stderr, "ERROR: %s::%s: an array of pointers cannot be reflected (a pointer is not saved)\n", struct_name, member->name);
+		g_reflection_error_count++;
+	}
+	char first = member->array_size[0];
+	bool b_name = ((first >= 'a') && (first <= 'z')) || ((first >= 'A') && (first <= 'Z')) || (first == '_');
+	if(member->b_config_size && !b_name)
+	{
+		fprintf(stderr, "ERROR: %s::%s[%s]: ConfigSize needs the name of a size, not a number\n", struct_name, member->name,
+		        member->array_size);
+		g_reflection_error_count++;
+	}
+}
+
 internal_f void
 generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta_node *_struct_meta)
 {	
@@ -430,8 +495,9 @@ generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta
 			{
 				// getting the token type token in here.
 				u32 member_flags = 0;
-				char *count_name = 0;
-				parse_member_params(_tokenizer, _struct_meta ? _struct_meta->name : (char*)"?", &member_flags, &count_name);
+				bool b_config_size = false;
+				char *struct_name = _struct_meta ? _struct_meta->name : (char*)"?";
+				parse_member_params(_tokenizer, struct_name, &member_flags, &b_config_size);
 				
 				token member_type_token = get_token(_tokenizer);
 				
@@ -475,7 +541,15 @@ generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta
 							snprintf(this_member->type, member_type_token.text_len + 1, "%s", member_type_token.text);
 							
 							this_member->flags = member_flags;
-							this_member->count_name = count_name;
+							this_member->b_config_size = b_config_size;
+
+							// A fixed array: "[<size>]" after its name.
+							this_member->array_size = parse_member_array_size(_tokenizer, struct_name, this_member->name);
+							if(this_member->array_size)
+							{
+								this_member->flags |= MemberFlag_IsArray;
+							}
+							check_member_array(struct_name, this_member);
 							
 							if(_struct_meta)
 							{
@@ -575,7 +649,8 @@ generate_enum_type_definition(tokenizer *_tokenizer, token enum_type_token, meta
 					// name cpy
 					member_node *this_member = (member_node*)malloc(sizeof(member_node));
 					this_member->next = 0;
-					this_member->count_name = 0;
+					this_member->array_size = 0;
+					this_member->b_config_size = false;
 					this_member->name = (char*)malloc(this_token.text_len + 1);
 					snprintf(this_member->name, this_token.text_len + 1, "%s", this_token.text);
 					
@@ -650,74 +725,6 @@ parse_enum(tokenizer *this_tokenizer)
 
 
 
-/** The reflected member of this struct called name; 0 if it has none. */
-internal_f member_node*
-find_struct_member(meta_node *struct_meta, char *name)
-{
-	for(member_node *member = struct_meta->member;
-		member;
-		member = member->next)
-	{
-		if(strcmp(member->name, name) == 0)
-		{
-			return member;
-		}
-	}
-	return 0;
-}
-
-/** Once a struct is read: each MY_PROPERTY(count=...) is a pointer and names a reflected u32 of the same struct. The pointer gets
- * MemberFlag_HasCount and its count MemberFlag_IsCount; anything else is an error (the build stops). */
-internal_f void
-check_member_counts(meta_node *struct_meta)
-{
-	for(member_node *member = struct_meta->member;
-		member;
-		member = member->next)
-	{
-		if(!member->count_name)
-		{
-			continue;
-		}
-
-		// Only a pointer can point to several.
-		if(!(member->flags & MemberFlag_IsPointer))
-		{
-			fprintf(stderr, "ERROR: %s::%s has count=%s but is not a pointer\n", struct_meta->name, member->name, member->count_name);
-			g_reflection_error_count++;
-			continue;
-		}
-
-		// Its count: a reflected u32 of this struct, not a pointer itself.
-		member_node *count = find_struct_member(struct_meta, member->count_name);
-		if(!count)
-		{
-			fprintf(stderr, "ERROR: %s::%s: count=%s is not a reflected member of %s\n", struct_meta->name, member->name,
-			        member->count_name, struct_meta->name);
-			g_reflection_error_count++;
-			continue;
-		}
-		if((strcmp(count->type, "u32") != 0) || (count->flags & MemberFlag_IsPointer))
-		{
-			fprintf(stderr, "ERROR: %s::%s: its count, %s, has to be a u32\n", struct_meta->name, member->name, member->count_name);
-			g_reflection_error_count++;
-			continue;
-		}
-
-		// Its own: two lists with one count would read and write each other's length.
-		if(count->flags & MemberFlag_IsCount)
-		{
-			fprintf(stderr, "ERROR: %s::%s: its count, %s, is the count of another list too\n", struct_meta->name, member->name,
-			        member->count_name);
-			g_reflection_error_count++;
-			continue;
-		}
-
-		member->flags |= MemberFlag_HasCount;
-		count->flags |= MemberFlag_IsCount;
-	}
-}
-
 // TODO: in the future we will set this to be serializable only the MY_PROPERTY() fields
 internal_f void
 parse_struct(tokenizer *_tokenizer, u32 type_flags, u32 declared_kind, char *declared_name)
@@ -766,7 +773,6 @@ parse_struct(tokenizer *_tokenizer, u32 type_flags, u32 declared_kind, char *dec
 	{
 		// generating the member definitio and the type definition for this struct
 		generate_member_definition(_tokenizer, struct_type_token, current_meta_node);
-		check_member_counts(current_meta_node);
 	}
 }
 
@@ -1148,17 +1154,19 @@ generate_member_definition_for_reflected()
 					   member_node_idx,
 					   member_flags_string[0] != 0 ? member_flags_string : "0");
 			}
-			else if(member_has_flag(member_idx, MemberFlag_HasCount))
+			else if(member_has_flag(member_idx, MemberFlag_IsArray))
 			{
-				// A list: also where its count is, by the compiler (a count that is not there does not compile).
-				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, OFFSET_OF(%s, %s)}, \n",
+				// A fixed array: how many fit, by the compiler (whatever its brackets say: a number, a constant, a size of the file).
+				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, (u32)(sizeof(((%s*)0)->%s) / sizeof(((%s*)0)->%s[0]))}, \n",
 					   member_idx->name,
 					   member_idx->type,
 					   node_idx->name,
 					   member_idx->name,
 					   member_flags_string,
 					   node_idx->name,
-					   member_idx->count_name);
+					   member_idx->name,
+					   node_idx->name,
+					   member_idx->name);
 			}
 			else
 			{
@@ -1476,4 +1484,130 @@ generate_declared_types_table(u32 side)
 	}
 	printf("};\n");
 	printf("static_assert((ArrayCount(k_game_types)) == GameType_End - GAME_TYPE_FIRST, \"One row per game type\");\n");
+}
+
+
+/////////////
+/// The file of sizes (-s): what MY_PROPERTY(ConfigSize) arrays take between their brackets ("sizes { UNIT_CARDS_MAX 8 }")
+
+struct config_size_t
+{
+	char *name;
+	u32 value;
+};
+
+#define CONFIG_SIZES_MAX 256
+config_size_t g_config_sizes[CONFIG_SIZES_MAX];
+u32 g_config_size_count = 0;
+
+/** Its "sizes { NAME number ... }" block into g_config_sizes. Errors to stderr (with the file): the count of them. */
+internal_f u32
+read_config_sizes(char *path)
+{
+	SCRATCH();
+	buffer_t file_buffer = read_file_and_add_null_at_end(temp_arena, path);
+	if(file_buffer.size == 0)
+	{
+		fprintf(stderr, "ERROR: could not read the file of sizes %s\n", path);
+		return 1;
+	}
+	tokenizer this_tokenizer = {};
+	this_tokenizer.at = (char*)file_buffer.data;
+
+	// "sizes {"
+	token sizes_token = get_token(&this_tokenizer);
+	if(!token_equals(sizes_token, "sizes") || (get_token(&this_tokenizer).type != Token_OpenBraces))
+	{
+		fprintf(stderr, "ERROR: %s: it has to be sizes { NAME number ... }\n", path);
+		return 1;
+	}
+
+	// Each name and its number, up to the '}'. The number is read as text: the tokenizer has no numbers.
+	for(;;)
+	{
+		token name_token = get_token(&this_tokenizer);
+		if(name_token.type == Token_CloseBraces)
+		{
+			return 0;
+		}
+		if((name_token.type != Token_Identifier) || (g_config_size_count == CONFIG_SIZES_MAX))
+		{
+			fprintf(stderr, "ERROR: %s: expected a name or '}' (at most %u sizes)\n", path, CONFIG_SIZES_MAX);
+			return 1;
+		}
+		eat_whitespaces(&this_tokenizer);
+		u32 value = 0;
+		char *digits = this_tokenizer.at;
+		while(is_numeric(this_tokenizer.at[0]))
+		{
+			value = value * 10 + (u32)(this_tokenizer.at[0] - '0');
+			++this_tokenizer.at;
+		}
+		if((this_tokenizer.at == digits) || (value == 0))
+		{
+			fprintf(stderr, "ERROR: %s: %.*s needs a number bigger than 0\n", path, name_token.text_len, name_token.text);
+			return 1;
+		}
+		config_size_t *config_size = &g_config_sizes[g_config_size_count++];
+		config_size->name = (char*)malloc(name_token.text_len + 1);
+		snprintf(config_size->name, name_token.text_len + 1, "%.*s", name_token.text_len, name_token.text);
+		config_size->value = value;
+	}
+}
+
+/** Every MY_PROPERTY(ConfigSize) array names a size of the file (-s given: b_sizes). Errors to stderr: the count of them. */
+internal_f u32
+check_config_sizes(bool b_sizes, char *sizes_path)
+{
+	u32 error_count = 0;
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		for(member_node *member = node->member;
+			member;
+			member = member->next)
+		{
+			// Only the ConfigSize arrays with a name (a number is said by check_member_array).
+			char first = member->array_size ? member->array_size[0] : 0;
+			bool b_name = ((first >= 'a') && (first <= 'z')) || ((first >= 'A') && (first <= 'Z')) || (first == '_');
+			if(!member->b_config_size || !b_name)
+			{
+				continue;
+			}
+			if(!b_sizes)
+			{
+				fprintf(stderr, "ERROR: %s::%s[%s] is ConfigSize, but the tool was not given a file of sizes (-s)\n", node->name,
+				        member->name, member->array_size);
+				++error_count;
+				continue;
+			}
+			bool b_found = false;
+			for(u32 idx = 0;
+				idx < g_config_size_count;
+				++idx)
+			{
+				b_found = b_found || (strcmp(g_config_sizes[idx].name, member->array_size) == 0);
+			}
+			if(!b_found)
+			{
+				fprintf(stderr, "ERROR: %s::%s: %s is not in %s\n", node->name, member->name, member->array_size, sizes_path);
+				++error_count;
+			}
+		}
+	}
+	return error_count;
+}
+
+/** The header of sizes, to stdout: one #define per size of the file, included before the structs that use them. */
+internal_f void
+generate_config_sizes_header(char *sizes_path)
+{
+	printf("/* GENERATED by mayorana-reflection (-s %s). Do not edit: change the file of sizes and build again. */\n\n", sizes_path);
+	for(u32 idx = 0;
+		idx < g_config_size_count;
+		++idx)
+	{
+		printf("#define %s %u\n", g_config_sizes[idx].name, g_config_sizes[idx].value);
+	}
 }

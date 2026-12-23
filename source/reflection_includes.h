@@ -17,7 +17,7 @@ struct member_definition
 	u32 meta_type;    // a pointer's is the type it points to
 	u32 offset;
 	u32 flags;        // member_flag
-	u32 count_offset; // only with MemberFlag_HasCount: where the u32 with how many it points to is (MY_PROPERTY(count=line_count))
+	u32 array_count;  // only with MemberFlag_IsArray: how many elements fit (cards[8]: 8), each of meta_type, one after another
 };
 
 typedef void (*printer_fn)(char*, void*);
@@ -40,8 +40,7 @@ enum member_flag : u32
 	MemberFlag_IsPointer = 1 << 0,
 	MemberFlag_IsEnum = 1 << 1,
 	MemberFlag_IsEnumField = 1 << 2,
-	MemberFlag_HasCount = 1 << 3, // a pointer to count_offset's number of its type, one after another: a list
-	MemberFlag_IsCount = 1 << 4,  // the u32 that says how many a HasCount pointer of its struct points to
+	MemberFlag_IsArray = 1 << 3,  // a fixed array inside the struct (cards[8]): array_count elements of meta_type
 		
 	MemberFlag_Num,
 };
