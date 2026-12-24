@@ -90,6 +90,7 @@ struct function_node
 	meta_node *parameters;  // its struct; 0 = it has none
 	bool b_question;        // it returns b32
 	bool b_wait;            // MY_FUNCTION(Wait)
+	bool b_event;           // MY_FUNCTION(Event): the tool writes its body
 
 	function_node *next;
 };
@@ -1491,7 +1492,7 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	*function = {};
 	function->help = copy_comment_above(file_begin, macro_at);
 
-	// MY_FUNCTION() or MY_FUNCTION(Wait); a parameter the tool does not know is an error.
+	// MY_FUNCTION(), MY_FUNCTION(Wait) or MY_FUNCTION(Event); a parameter the tool does not know is an error.
 	require_token(_tokenizer, Token_OpenParen);
 	for(;;)
 	{
@@ -1503,6 +1504,10 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		if(token_equals(this_token, "Wait"))
 		{
 			function->b_wait = true;
+		}
+		else if(token_equals(this_token, "Event"))
+		{
+			function->b_event = true;
 		}
 		else if(this_token.type != Token_Coma)
 		{
@@ -1529,9 +1534,14 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	}
 	function->name = copy_token_text(name_token);
 
-	// void: it does something. b32: it is a question or, with Wait, whether it is over.
+	// void: it does something. b32: it is a question or, with Wait, whether it is over. An event: u32, how many blueprints heard it.
 	function->b_question = token_equals(return_token, "b32");
-	if(!function->b_question && !token_equals(return_token, "void"))
+	if(function->b_event && !token_equals(return_token, "u32"))
+	{
+		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) returns u32, how many blueprints heard it\n", function->name);
+		g_reflection_error_count++;
+	}
+	else if(!function->b_event && !function->b_question && !token_equals(return_token, "void"))
 	{
 		fprintf(stderr, "ERROR: %s: a MY_FUNCTION returns void or b32\n", function->name);
 		g_reflection_error_count++;
@@ -1544,6 +1554,18 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	if(!parse_function_parameters(_tokenizer, function))
 	{
 		return;
+	}
+
+	// An event is said by the code and heard by the blueprints: its body only passes it on, and is written here (generate_function_events).
+	if(function->b_event && (function->b_wait || function->component_struct))
+	{
+		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) does not wait and is of no component\n", function->name);
+		g_reflection_error_count++;
+	}
+	if(function->b_event && (get_token(_tokenizer).type != Token_Semicolon))
+	{
+		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) has no body, the reflection tool writes it\n", function->name);
+		g_reflection_error_count++;
 	}
 
 	// In the order they are written; a name is its word in the files, so there is only one.
@@ -1763,11 +1785,71 @@ generate_function_structs()
 	}
 }
 
-/** For each function, its bridge (it takes the parameters out of their struct and calls it: a function only known by its types while running
- * cannot be called in C++), and then their table (blueprint_function_desc_t, blueprint_types.h). To stdout, after the reflection. Nothing if
- * there are none. */
+/** The parameters of a function, forwards: idx 0 is the first one written, whichever way the list goes now. 0 after the last one. */
+internal_f u32
+count_function_parameters(function_node *function)
+{
+	u32 count = 0;
+	for(member_node *member = function->parameters ? function->parameters->member : 0;
+		member;
+		member = member->next)
+	{
+		++count;
+	}
+	return count;
+}
+
+/** The body of each event: its parameters into their struct, and to the blueprints. To stdout, after the reflection (the lists of members
+ * go forwards by then). */
 internal_f void
-generate_functions_table(u32 side)
+generate_function_events()
+{
+	for(function_node *function = first_function_node;
+		function;
+		function = function->next)
+	{
+		// More parameters than a box keeps in its file does not compile.
+		printf("\nstatic_assert(%u <= BLUEPRINT_PARAMETERS_MAX, \"%s has more parameters than a box (BLUEPRINT_PARAMETERS_MAX)\");\n",
+		       count_function_parameters(function), function->name);
+		if(!function->b_event)
+		{
+			continue;
+		}
+		printf("static u32\n%s(blueprint_call_t *call", function->name);
+		for(member_node *member = function->parameters ? function->parameters->member : 0;
+			member;
+			member = member->next)
+		{
+			printf(", %s %s", member->type, member->name);
+		}
+		printf(")\n{\n");
+		if(function->parameters)
+		{
+			printf("\t%s parameters = {};\n", function->parameters->name);
+			for(member_node *member = function->parameters->member;
+				member;
+				member = member->next)
+			{
+				printf("\tparameters.%s = %s;\n", member->name, member->name);
+			}
+		}
+		printf("\treturn BlueprintManagerSendEvent(SUBSYSTEM(call->shared_data, BlueprintManager), call, (char*)\"%s\", %s);\n}\n", function->name,
+		       function->parameters ? "&parameters" : "0");
+	}
+}
+
+/** The rows of a side: the engine's have their code in them; a game's have not, the engine keeps a copy of them that does not point into the
+ * game (its code is in a table apart, k_game_function_code, that the game registers while it runs). */
+internal_f char*
+functions_table_name(u32 side)
+{
+	return (side == DeclaredSide_Engine) ? (char*)"k_blueprint_functions_reflected" : (char*)"k_game_functions";
+}
+
+/** For each function, its bridge (it takes the parameters out of their struct and calls it: a function only known by its types while running
+ * cannot be called in C++). To stdout, after the events. Nothing if there are none. */
+internal_f void
+generate_function_bridges(u32 side)
 {
 	if(!first_function_node)
 	{
@@ -1777,6 +1859,10 @@ generate_functions_table(u32 side)
 		function;
 		function = function->next)
 	{
+		if(function->b_event)
+		{
+			continue;
+		}
 		printf("\nstatic b32\nblueprint_bridge_%s(blueprint_call_t *call, void *component, void *parameters)\n{\n\t%s%s(call", function->name,
 		       function->b_question ? "return " : "", function->name);
 		if(function->component)
@@ -1792,12 +1878,37 @@ generate_functions_table(u32 side)
 		printf(function->b_question ? ");\n}\n" : ");\n\treturn true;\n}\n");
 	}
 
-	printf("\nstatic const blueprint_function_desc_t k_blueprint_functions_reflected[] =\n{\n");
+	if(side != DeclaredSide_Engine)
+	{
+		printf("\nstatic const blueprint_function_code_t k_game_function_code[] =\n{\n");
+		for(function_node *function = first_function_node;
+			function;
+			function = function->next)
+		{
+			if(!function->b_event)
+			{
+				printf("\t{ \"%s\", blueprint_bridge_%s },\n", function->name, function->name);
+			}
+		}
+		printf("};\n");
+	}
+}
+
+/** Their table (blueprint_function_desc_t, blueprint_types.h). To stdout, after the reflection. Nothing if there are none. */
+internal_f void
+generate_functions_table(u32 side)
+{
+	if(!first_function_node)
+	{
+		return;
+	}
+	printf("\nstatic const blueprint_function_desc_t %s[] =\n{\n", functions_table_name(side));
 	for(function_node *function = first_function_node;
 		function;
 		function = function->next)
 	{
-		char *kind = function->b_wait ? (char*)"BlueprintFunction_Wait" :
+		char *kind = function->b_event ? (char*)"BlueprintFunction_Event" :
+		             function->b_wait ? (char*)"BlueprintFunction_Wait" :
 		             function->b_question ? (char*)"BlueprintFunction_Question" : (char*)"BlueprintFunction_Action";
 		printf("\t{ %s, \"%s\", \"%s\", ", kind, function->name, function->help);
 		if(function->component)
@@ -1808,7 +1919,15 @@ generate_functions_table(u32 side)
 		{
 			printf("0, ");
 		}
-		printf("MetaType_%s, blueprint_bridge_%s },\n", function->parameters ? function->parameters->name : "none", function->name);
+		printf("MetaType_%s, ", function->parameters ? function->parameters->name : "none");
+		if(function->b_event || (side != DeclaredSide_Engine))
+		{
+			printf("0 },\n"); // nobody calls an event from a blueprint; a game's code is apart
+		}
+		else
+		{
+			printf("blueprint_bridge_%s },\n", function->name);
+		}
 	}
 	printf("};\n");
 }
