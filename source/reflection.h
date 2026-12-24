@@ -1470,15 +1470,15 @@ generate_declared_types_table(u32 side)
 		return;
 	}
 
-	// A game's types: kind, number, word, struct (game_type_desc_t, game_api.h).
-	printf("static const game_type_desc_t k_game_types[] =\n{\n");
+	// A game's types: kind, number, word, struct (class_desc_t, class_desc.h).
+	printf("static const class_desc_t k_game_types[] =\n{\n");
 	for(meta_node *node = first_parsed_meta_node();
 		node;
 		node = node->next)
 	{
 		if(node->declared_kind != DeclaredKind_None)
 		{
-			char *kind = (node->declared_kind == DeclaredKind_Component) ? (char*)"GameTypeKind_Component" : (char*)"GameTypeKind_DataAsset";
+			char *kind = (node->declared_kind == DeclaredKind_Component) ? (char*)"ClassKind_Component" : (char*)"ClassKind_DataAsset";
 			printf("\t{ %s, GameType_%s, \"%s\", MetaType_%s },\n", kind, node->declared_name, node->declared_name, node->name);
 		}
 	}
