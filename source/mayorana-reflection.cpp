@@ -7,8 +7,10 @@
 
 /* Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] <header1.h> [header2.h ...]
  *
- * Parses the headers for MY_STRUCT / MY_ENUM / MY_PROPERTY and writes the generated metadata (meta_type enum,
+ * Parses the headers for MY_STRUCT / MY_ENUM / MY_PROPERTY / MY_FUNCTION and writes the generated metadata (meta_type enum,
  * member and type definitions, all_type_definitions table) to the output file.
+ * A MY_FUNCTION() is a box of the blueprints: a reflected struct with its parameters, a bridge that calls it and its row in
+ * k_blueprint_functions_reflected.
  * With -t, the types the structs declare (MY_STRUCT(Component=Health), MY_STRUCT(DataAsset=Dialog)): their enum and names in types.h, and
  * their rows at the end of the output; engine or game says whose (their names and numbers). Without it, declaring a type is an error.
  * With -s, the file of sizes ("sizes { UNIT_CARDS_MAX 8 }"): a #define per size in sizes.h, and every MY_PROPERTY(ConfigSize) array has to
@@ -95,6 +97,7 @@ int main(int arg_num, char** args)
 	}
 	
 	g_reflection_error_count += check_declared_types(declared_side);
+	g_reflection_error_count += check_functions();
 	if(sizes_path)
 	{
 		g_reflection_error_count += read_config_sizes(sizes_path);
@@ -118,13 +121,17 @@ int main(int arg_num, char** args)
 	// Once the data is gathered, we generate it here in the correct order.
 	generate_meta_enum_for_reflected();
 	generate_basic_types_definition();
+	generate_function_structs(); // before generate_member_definition_for_reflected, which turns the members round
 	generate_member_definition_for_reflected();
 	generate_type_definition_for_reflected();
 	generate_type_definition_table();
 	if(types_path)
 	{
 		generate_declared_types_table(declared_side);
-
+	}
+	generate_functions_table(declared_side);
+	if(types_path)
+	{
 		// Then the header of types, in its own file.
 		if(!freopen(types_path, "w", stdout))
 		{

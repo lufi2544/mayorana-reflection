@@ -9,6 +9,7 @@
 #define MY_STRUCT(...)
 #define MY_ENUM(...)
 #define MY_PROPERTY(...)
+#define MY_FUNCTION(...)
 
 
 struct member_definition

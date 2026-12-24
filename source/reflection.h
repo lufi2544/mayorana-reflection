@@ -79,6 +79,24 @@ struct meta_node
 };
 
 
+/* A function marked MY_FUNCTION(): a box of the blueprints. Its parameters are a reflected struct like any other, function_<name>_t, that
+ * the tool writes (its meta_node goes in the list with the rest). */
+struct function_node
+{
+	char *name;
+	char *help;             // the comment above it, in one line; "" = none
+	char *component_struct; // the component it is of (health_component_t: the pointer after the call); 0 = none
+	meta_node *component;   // that struct, found when everything is parsed (check_functions)
+	meta_node *parameters;  // its struct; 0 = it has none
+	bool b_question;        // it returns b32
+	bool b_wait;            // MY_FUNCTION(Wait)
+
+	function_node *next;
+};
+
+function_node *first_function_node = 0;
+function_node *last_function_node = 0;
+
 // Errors found while parsing. The tool returns a non zero exit code if any, so the build stops.
 u32 g_reflection_error_count = 0;
 
@@ -1283,6 +1301,273 @@ generate_type_definition_table()
 }
 
 
+/////////////
+/// MY_FUNCTION(): the functions the blueprints can call
+
+/** A copy of a token's text, with its 0. */
+internal_f char*
+copy_token_text(token _token)
+{
+	char *text = (char*)malloc(_token.text_len + 1);
+	memcpy(text, _token.text, _token.text_len);
+	text[_token.text_len] = 0;
+	return text;
+}
+
+/** The comment that ends right above `at` (the lines of // or the block), in one line and ready to go between quotes; "" if there is none. */
+internal_f char*
+copy_comment_above(char *file_begin, char *at)
+{
+	// Where the comment ends: only spaces between it and the macro.
+	char *end = at;
+	while((end > file_begin) && is_white_space(end[-1]))
+	{
+		--end;
+	}
+
+	// Where it begins: its opening, or the first of the lines in a row that begin with //.
+	char *begin = end;
+	if((end - file_begin >= 4) && (end[-1] == '/') && (end[-2] == '*'))
+	{
+		end -= 2;
+		begin = end;
+		while((begin > file_begin) && !((begin[0] == '/') && (begin[1] == '*')))
+		{
+			--begin;
+		}
+	}
+	else
+	{
+		for(;;)
+		{
+			char *line = begin;
+			while((line > file_begin) && (line[-1] != '\n'))
+			{
+				--line;
+			}
+			char *text = line;
+			while((*text == ' ') || (*text == '\t'))
+			{
+				++text;
+			}
+			if((text[0] != '/') || (text[1] != '/') || (text >= end))
+			{
+				break;
+			}
+			begin = line;
+			if(line == file_begin)
+			{
+				break;
+			}
+			--begin; // the end of the line before
+		}
+	}
+
+	// Its words, one space between them, without what draws the comment (/, * at the start of a line).
+	char *help = (char*)malloc((end - begin) * 2 + 1);
+	u32 length = 0;
+	bool b_line_start = true;
+	bool b_space = false;
+	for(char *c = begin;
+		c < end;
+		++c)
+	{
+		if(is_white_space(*c))
+		{
+			b_line_start = b_line_start || (*c == '\n');
+			b_space = true;
+			continue;
+		}
+		if(b_line_start && ((*c == '*') || (*c == '/')))
+		{
+			continue;
+		}
+		b_line_start = false;
+		if(b_space && (length > 0))
+		{
+			help[length++] = ' ';
+		}
+		b_space = false;
+		if((*c == '"') || (*c == '\\'))
+		{
+			help[length++] = '\\';
+		}
+		help[length++] = *c;
+	}
+	help[length] = 0;
+	return help;
+}
+
+/** A new reflected struct at the end of the list, without members. */
+internal_f meta_node*
+add_generated_struct(char *name)
+{
+	meta_node *node = new meta_node();
+	node->name = name;
+	node->flags = TypeFlag_IsStruct;
+	node->prev = current_meta_node;
+	if(current_meta_node)
+	{
+		current_meta_node->next = node;
+	}
+	current_meta_node = node;
+	return node;
+}
+
+/** What is between the parentheses of a marked function: "blueprint_call_t *call", then a pointer to its component if it is of one, then
+ * its parameters, by value. False (said) if it is not that. */
+internal_f bool
+parse_function_parameters(tokenizer *_tokenizer, function_node *function)
+{
+	for(u32 idx = 0;;
+		++idx)
+	{
+		// "<type> [*] <name>" and what comes after it.
+		token type_token = get_token(_tokenizer);
+		token name_token = get_token(_tokenizer);
+		bool b_pointer = (name_token.type == Token_Asterisk);
+		if(b_pointer)
+		{
+			name_token = get_token(_tokenizer);
+		}
+		token after_token = get_token(_tokenizer);
+		bool b_last = (after_token.type == Token_CloseParen);
+
+		if(idx == 0)
+		{
+			if(!token_equals(type_token, "blueprint_call_t") || !b_pointer || (name_token.type != Token_Identifier) ||
+			   (!b_last && (after_token.type != Token_Coma)))
+			{
+				fprintf(stderr, "ERROR: %s: the first parameter of a MY_FUNCTION is a blueprint_call_t *call\n", function->name);
+				g_reflection_error_count++;
+				return false;
+			}
+		}
+		else if((type_token.type != Token_Identifier) || (name_token.type != Token_Identifier) || (!b_last && (after_token.type != Token_Coma)))
+		{
+			fprintf(stderr, "ERROR: %s: its parameter %u is not a type and a name (no arrays, no const, no defaults)\n", function->name, idx);
+			g_reflection_error_count++;
+			return false;
+		}
+		else if(b_pointer && (idx == 1))
+		{
+			function->component_struct = copy_token_text(type_token); // that it is a component, when everything is parsed
+		}
+		else if(b_pointer)
+		{
+			fprintf(stderr, "ERROR: %s: %.*s is a pointer: only its component can be one, right after the call\n", function->name,
+			        name_token.text_len, name_token.text);
+			g_reflection_error_count++;
+		}
+		else
+		{
+			// A member of its struct.
+			if(!function->parameters)
+			{
+				u32 size = (u32)strlen(function->name) + 16;
+				char *struct_name = (char*)malloc(size);
+				snprintf(struct_name, size, "function_%s_t", function->name);
+				function->parameters = add_generated_struct(struct_name);
+			}
+			member_node *member = (member_node*)malloc(sizeof(member_node));
+			*member = {};
+			member->type = copy_token_text(type_token);
+			member->name = copy_token_text(name_token);
+			member->next = function->parameters->member; // backwards, as every struct (generate_member_definition_for_reflected)
+			function->parameters->member = member;
+		}
+		if(b_last)
+		{
+			return true;
+		}
+	}
+}
+
+/** From after the MY_FUNCTION token (at `macro_at` in the file): its parameters, and the prototype it marks. */
+internal_f void
+parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
+{
+	function_node *function = (function_node*)malloc(sizeof(function_node));
+	*function = {};
+	function->help = copy_comment_above(file_begin, macro_at);
+
+	// MY_FUNCTION() or MY_FUNCTION(Wait); a parameter the tool does not know is an error.
+	require_token(_tokenizer, Token_OpenParen);
+	for(;;)
+	{
+		token this_token = get_token(_tokenizer);
+		if((this_token.type == Token_CloseParen) || (this_token.type == Token_EndOfStream))
+		{
+			break;
+		}
+		if(token_equals(this_token, "Wait"))
+		{
+			function->b_wait = true;
+		}
+		else if(this_token.type != Token_Coma)
+		{
+			fprintf(stderr, "ERROR: unknown MY_FUNCTION parameter \"%.*s\"\n", this_token.text_len, this_token.text);
+			g_reflection_error_count++;
+		}
+	}
+
+	// What it returns and its name: the last two words before the '(' (before them, internal_f or global_f).
+	token return_token = {};
+	token name_token = {};
+	token this_token = get_token(_tokenizer);
+	while((this_token.type == Token_Identifier) || (this_token.type == Token_Asterisk))
+	{
+		return_token = name_token;
+		name_token = this_token;
+		this_token = get_token(_tokenizer);
+	}
+	if((this_token.type != Token_OpenParen) || (name_token.type != Token_Identifier) || !return_token.text)
+	{
+		fprintf(stderr, "ERROR: MY_FUNCTION() is not before a function\n");
+		g_reflection_error_count++;
+		return;
+	}
+	function->name = copy_token_text(name_token);
+
+	// void: it does something. b32: it is a question or, with Wait, whether it is over.
+	function->b_question = token_equals(return_token, "b32");
+	if(!function->b_question && !token_equals(return_token, "void"))
+	{
+		fprintf(stderr, "ERROR: %s: a MY_FUNCTION returns void or b32\n", function->name);
+		g_reflection_error_count++;
+	}
+	if(function->b_wait && !function->b_question)
+	{
+		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Wait) returns b32, whether it is over\n", function->name);
+		g_reflection_error_count++;
+	}
+	if(!parse_function_parameters(_tokenizer, function))
+	{
+		return;
+	}
+
+	// In the order they are written; a name is its word in the files, so there is only one.
+	for(function_node *other = first_function_node;
+		other;
+		other = other->next)
+	{
+		if(strcmp(other->name, function->name) == 0)
+		{
+			fprintf(stderr, "ERROR: there are two MY_FUNCTION called %s\n", function->name);
+			g_reflection_error_count++;
+		}
+	}
+	if(last_function_node)
+	{
+		last_function_node->next = function;
+	}
+	else
+	{
+		first_function_node = function;
+	}
+	last_function_node = function;
+}
+
 internal_f u32 
 gather_metadata_for_reflected(char *file)
 {
@@ -1322,6 +1607,10 @@ gather_metadata_for_reflected(char *file)
 				if(token_is_reflected(this_token, &this_tokenizer) )
 				{
 					parse_reflected(&this_tokenizer);
+				}
+				else if(token_equals(this_token, "MY_FUNCTION"))
+				{
+					parse_function(&this_tokenizer, (char*)file_buffer.data, this_token.text);
 				}
 			}break;
 			
@@ -1379,6 +1668,149 @@ check_declared_types(u32 side)
 		}
 	}
 	return error_count;
+}
+
+/** The marked functions, with everything parsed: finds the component of each one, and that its parameters are reflected types. Errors to
+ * stderr; the count of them. */
+internal_f u32
+check_functions()
+{
+	u32 error_count = 0;
+	for(function_node *function = first_function_node;
+		function;
+		function = function->next)
+	{
+		for(meta_node *node = first_parsed_meta_node();
+			function->component_struct && node;
+			node = node->next)
+		{
+			if((node->declared_kind == DeclaredKind_Component) && (strcmp(node->name, function->component_struct) == 0))
+			{
+				function->component = node;
+			}
+		}
+		if(function->component_struct && !function->component)
+		{
+			fprintf(stderr, "ERROR: %s: %s is not a component (MY_STRUCT(Component=...)): only one can be a pointer\n", function->name,
+			        function->component_struct);
+			++error_count;
+		}
+
+		for(member_node *member = function->parameters ? function->parameters->member : 0;
+			member;
+			member = member->next)
+		{
+			bool b_known = false;
+			for(u32 idx = 0;
+				idx < ArrayCount(basic_meta_types);
+				++idx)
+			{
+				b_known = b_known || (strcmp(basic_meta_types[idx], member->type) == 0);
+			}
+			for(meta_node *node = first_parsed_meta_node();
+				node;
+				node = node->next)
+			{
+				b_known = b_known || (strcmp(node->name, member->type) == 0);
+			}
+			if(!b_known)
+			{
+				fprintf(stderr, "ERROR: %s: the type of %s, %s, is not reflected%s\n", function->name, member->name, member->type,
+				        (strcmp(member->type, "b32") == 0) ? " (a bool is)" : "");
+				++error_count;
+			}
+		}
+	}
+	return error_count;
+}
+
+/** The structs of the functions' parameters, to stdout: after the types they use, before the reflection that describes them. */
+internal_f void
+generate_function_structs()
+{
+	for(function_node *function = first_function_node;
+		function;
+		function = function->next)
+	{
+		if(!function->parameters)
+		{
+			continue;
+		}
+
+		// The members are still backwards here: written from the last to the first.
+		u32 member_count = 0;
+		for(member_node *member = function->parameters->member;
+			member;
+			member = member->next)
+		{
+			++member_count;
+		}
+		printf("struct %s\n{\n", function->parameters->name);
+		for(u32 left = member_count;
+			left > 0;
+			--left)
+		{
+			member_node *member = function->parameters->member;
+			for(u32 idx = 1;
+				idx < left;
+				++idx)
+			{
+				member = member->next;
+			}
+			printf("\t%s %s;\n", member->type, member->name);
+		}
+		printf("};\n\n");
+	}
+}
+
+/** For each function, its bridge (it takes the parameters out of their struct and calls it: a function only known by its types while running
+ * cannot be called in C++), and then their table (blueprint_function_desc_t, blueprint_types.h). To stdout, after the reflection. Nothing if
+ * there are none. */
+internal_f void
+generate_functions_table(u32 side)
+{
+	if(!first_function_node)
+	{
+		return;
+	}
+	for(function_node *function = first_function_node;
+		function;
+		function = function->next)
+	{
+		printf("\nstatic b32\nblueprint_bridge_%s(blueprint_call_t *call, void *component, void *parameters)\n{\n\t%s%s(call", function->name,
+		       function->b_question ? "return " : "", function->name);
+		if(function->component)
+		{
+			printf(", (%s*)component", function->component->name);
+		}
+		for(member_node *member = function->parameters ? function->parameters->member : 0;
+			member;
+			member = member->next)
+		{
+			printf(", ((%s*)parameters)->%s", function->parameters->name, member->name);
+		}
+		printf(function->b_question ? ");\n}\n" : ");\n\treturn true;\n}\n");
+	}
+
+	printf("\nstatic const blueprint_function_desc_t k_blueprint_functions_reflected[] =\n{\n");
+	for(function_node *function = first_function_node;
+		function;
+		function = function->next)
+	{
+		char *kind = function->b_wait ? (char*)"BlueprintFunction_Wait" :
+		             function->b_question ? (char*)"BlueprintFunction_Question" : (char*)"BlueprintFunction_Action";
+		printf("\t{ %s, \"%s\", \"%s\", ", kind, function->name, function->help);
+		if(function->component)
+		{
+			printf("%s%s, ", (side == DeclaredSide_Engine) ? "ComponentType_" : "GameType_", function->component->declared_name);
+		}
+		else
+		{
+			printf("0, ");
+		}
+		printf("MetaType_%s, blueprint_bridge_%s },\n", function->parameters ? function->parameters->name : "none", function->name);
+	}
+	printf("};\n");
 }
 
 /** The header of types, to stdout: only what does not need the structs (their numbers, their names for the macros), so it can be
