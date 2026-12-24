@@ -89,6 +89,7 @@ struct function_node
 	meta_node *component;   // that struct, found when everything is parsed (check_functions)
 	meta_node *parameters;  // its struct; 0 = it has none
 	bool b_question;        // it returns b32
+	char *result_type;      // it returns this, a value for the parameters of others; 0 = void, b32, or an event
 	bool b_wait;            // MY_FUNCTION(Wait)
 	bool b_event;           // MY_FUNCTION(Event): the tool writes its body
 
@@ -1534,17 +1535,22 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	}
 	function->name = copy_token_text(name_token);
 
-	// void: it does something. b32: it is a question or, with Wait, whether it is over. An event: u32, how many blueprints heard it.
+	// void: it does something. b32: it is a question or, with Wait, whether it is over. An event: u32, how many blueprints heard it. Any other
+	// type: a value, for the parameters of the others (that it is reflected, when everything is parsed).
 	function->b_question = token_equals(return_token, "b32");
 	if(function->b_event && !token_equals(return_token, "u32"))
 	{
 		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) returns u32, how many blueprints heard it\n", function->name);
 		g_reflection_error_count++;
 	}
+	else if(return_token.type == Token_Asterisk)
+	{
+		fprintf(stderr, "ERROR: %s: a MY_FUNCTION returns void, b32 or a reflected type by value, not a pointer\n", function->name);
+		g_reflection_error_count++;
+	}
 	else if(!function->b_event && !function->b_question && !token_equals(return_token, "void"))
 	{
-		fprintf(stderr, "ERROR: %s: a MY_FUNCTION returns void or b32\n", function->name);
-		g_reflection_error_count++;
+		function->result_type = copy_token_text(return_token);
 	}
 	if(function->b_wait && !function->b_question)
 	{
@@ -1692,8 +1698,33 @@ check_declared_types(u32 side)
 	return error_count;
 }
 
-/** The marked functions, with everything parsed: finds the component of each one, and that its parameters are reflected types. Errors to
- * stderr; the count of them. */
+/** A type that has its own row in the reflection: a basic one, or a struct or an enum that was parsed. */
+internal_f bool
+is_reflected_type(char *type)
+{
+	for(u32 idx = 0;
+		idx < ArrayCount(basic_meta_types);
+		++idx)
+	{
+		if(strcmp(basic_meta_types[idx], type) == 0)
+		{
+			return true;
+		}
+	}
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(strcmp(node->name, type) == 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/** The marked functions, with everything parsed: finds the component of each one, and that its parameters and what it returns are reflected
+ * types. Errors to stderr; the count of them. */
 internal_f u32
 check_functions()
 {
@@ -1722,25 +1753,18 @@ check_functions()
 			member;
 			member = member->next)
 		{
-			bool b_known = false;
-			for(u32 idx = 0;
-				idx < ArrayCount(basic_meta_types);
-				++idx)
-			{
-				b_known = b_known || (strcmp(basic_meta_types[idx], member->type) == 0);
-			}
-			for(meta_node *node = first_parsed_meta_node();
-				node;
-				node = node->next)
-			{
-				b_known = b_known || (strcmp(node->name, member->type) == 0);
-			}
-			if(!b_known)
+			if(!is_reflected_type(member->type))
 			{
 				fprintf(stderr, "ERROR: %s: the type of %s, %s, is not reflected%s\n", function->name, member->name, member->type,
 				        (strcmp(member->type, "b32") == 0) ? " (a bool is)" : "");
 				++error_count;
 			}
+		}
+		if(function->result_type && !is_reflected_type(function->result_type))
+		{
+			fprintf(stderr, "ERROR: %s: it returns %s, that is not reflected (void: it does something; b32: a question; a reflected type: a value)\n",
+			        function->name, function->result_type);
+			++error_count;
 		}
 	}
 	return error_count;
@@ -1811,6 +1835,11 @@ generate_function_events()
 		// More parameters than a box keeps in its file does not compile.
 		printf("\nstatic_assert(%u <= BLUEPRINT_PARAMETERS_MAX, \"%s has more parameters than a box (BLUEPRINT_PARAMETERS_MAX)\");\n",
 		       count_function_parameters(function), function->name);
+		if(function->parameters)
+		{
+			printf("static_assert(sizeof(%s) <= BLUEPRINT_PARAMETERS_SIZE_MAX, \"The parameters of %s are too big (BLUEPRINT_PARAMETERS_SIZE_MAX)\");\n",
+			       function->parameters->name, function->name);
+		}
 		if(!function->b_event)
 		{
 			continue;
@@ -1863,8 +1892,12 @@ generate_function_bridges(u32 side)
 		{
 			continue;
 		}
-		printf("\nstatic b32\nblueprint_bridge_%s(blueprint_call_t *call, void *component, void *parameters)\n{\n\t%s%s(call", function->name,
-		       function->b_question ? "return " : "", function->name);
+		printf("\nstatic b32\nblueprint_bridge_%s(blueprint_call_t *call, void *component, void *parameters, void *result)\n{\n\t", function->name);
+		if(function->result_type)
+		{
+			printf("*(%s*)result = ", function->result_type);
+		}
+		printf("%s%s(call", function->b_question ? "return " : "", function->name);
 		if(function->component)
 		{
 			printf(", (%s*)component", function->component->name);
@@ -1909,7 +1942,8 @@ generate_functions_table(u32 side)
 	{
 		char *kind = function->b_event ? (char*)"BlueprintFunction_Event" :
 		             function->b_wait ? (char*)"BlueprintFunction_Wait" :
-		             function->b_question ? (char*)"BlueprintFunction_Question" : (char*)"BlueprintFunction_Action";
+		             function->b_question ? (char*)"BlueprintFunction_Question" :
+		             function->result_type ? (char*)"BlueprintFunction_Value" : (char*)"BlueprintFunction_Action";
 		printf("\t{ %s, \"%s\", \"%s\", ", kind, function->name, function->help);
 		if(function->component)
 		{
@@ -1920,6 +1954,7 @@ generate_functions_table(u32 side)
 			printf("0, ");
 		}
 		printf("MetaType_%s, ", function->parameters ? function->parameters->name : "none");
+		printf("MetaType_%s, ", function->result_type ? function->result_type : "none");
 		if(function->b_event || (side != DeclaredSide_Engine))
 		{
 			printf("0 },\n"); // nobody calls an event from a blueprint; a game's code is apart
