@@ -5,7 +5,8 @@
 // Reflection files
 #include "reflection.h"
 
-/* Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] <header1.h> [header2.h ...]
+/* Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] [-c <callbacks.cpp>]
+ *                            [-a <functions.h> <names.h>] [-u <types.h> <table.cpp>] <header1.h> [header2.h ...]
  *
  * Parses the headers for MY_STRUCT / MY_ENUM / MY_PROPERTY / MY_FUNCTION and writes the generated metadata (meta_type enum,
  * member and type definitions, all_type_definitions table) to the output file.
@@ -17,12 +18,30 @@
  * their rows at the end of the output; engine or game says whose (their names and numbers). Without it, declaring a type is an error.
  * With -s, the file of sizes ("sizes { UNIT_CARDS_MAX 8 }"): a #define per size in sizes.h, and every MY_PROPERTY(ConfigSize) array has to
  * name one of them.
+ * With -c, the functions the engine calls by themselves: MY_STRUCT(Component=Trap, Callbacks=(Begin, Update)) gives the prototypes of
+ * TrapOnBegin and TrapOnUpdate, which somebody writes, and their row; MY_STRUCT(GameMode=Battle, Callbacks=(...)), the same with
+ * BattleModeOnBegin, and the game's modes. Without it, asking for one is an error.
+ * With -a, the functions marked MY_GAME_API(): their list, ENGINE_API(return type, name, (parameters)), and their names in the game.
+ * With -u, the enum marked MY_ENUM(Subsystems): their types and their table.
  * Diagnostics go to stderr. Returns non zero on any error, so a build script can stop. */
 
 internal_f void
 print_usage()
 {
-	fprintf(stderr, "Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] <header1.h> [header2.h ...]\n");
+	fprintf(stderr, "Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] [-c <callbacks.cpp>] "
+	        "[-a <functions.h> <names.h>] [-u <types.h> <table.cpp>] <header1.h> [header2.h ...]\n");
+}
+
+/** The generators print to stdout: from here on, to this file. */
+internal_f bool
+print_to_file(char *path)
+{
+	if(!freopen(path, "w", stdout))
+	{
+		fprintf(stderr, "ERROR: could not open %s for writing\n", path);
+		return false;
+	}
+	return true;
 }
 
 int main(int arg_num, char** args)
@@ -33,6 +52,11 @@ int main(int arg_num, char** args)
 	char *types_path = 0;
 	char *sizes_path = 0;
 	char *sizes_output_path = 0;
+	char *callbacks_path = 0;
+	char *api_path = 0;
+	char *api_names_path = 0;
+	char *subsystem_types_path = 0;
+	char *subsystem_table_path = 0;
 	u32 declared_side = DeclaredSide_None;
 	u32 first_input = 0;
 	for(int idx = 1;
@@ -62,6 +86,23 @@ int main(int arg_num, char** args)
 			// The file of sizes and the header it becomes.
 			sizes_path = args[idx + 1];
 			sizes_output_path = args[idx + 2];
+			idx += 2;
+		}
+		else if((strcmp(args[idx], "-c") == 0) && (idx + 1 < arg_num))
+		{
+			callbacks_path = args[idx + 1];
+			++idx;
+		}
+		else if((strcmp(args[idx], "-a") == 0) && (idx + 2 < arg_num))
+		{
+			api_path = args[idx + 1];
+			api_names_path = args[idx + 2];
+			idx += 2;
+		}
+		else if((strcmp(args[idx], "-u") == 0) && (idx + 2 < arg_num))
+		{
+			subsystem_types_path = args[idx + 1];
+			subsystem_table_path = args[idx + 2];
 			idx += 2;
 		}
 		else
@@ -100,6 +141,12 @@ int main(int arg_num, char** args)
 	
 	g_reflection_error_count += check_declared_types(declared_side);
 	g_reflection_error_count += check_functions();
+	g_reflection_error_count += check_callbacks(declared_side, callbacks_path != 0);
+	if(subsystem_types_path && !g_subsystems_node)
+	{
+		fprintf(stderr, "ERROR: no enum is marked MY_ENUM(Subsystems)\n");
+		g_reflection_error_count++;
+	}
 	if(sizes_path)
 	{
 		g_reflection_error_count += read_config_sizes(sizes_path);
@@ -111,10 +158,8 @@ int main(int arg_num, char** args)
 		return 1;
 	}
 	
-	// The generators print to stdout: send it to the output file.
-	if(!freopen(output_path, "w", stdout))
+	if(!print_to_file(output_path))
 	{
-		fprintf(stderr, "ERROR: could not open %s for writing\n", output_path);
 		return 1;
 	}
 	
@@ -140,25 +185,56 @@ int main(int arg_num, char** args)
 	printf("\n#ifndef REFLECTION_ONLY_FUNCTIONS\n");
 	generate_functions_table(declared_side);
 	printf("\n#endif // REFLECTION_ONLY_FUNCTIONS\n");
+	// Then each of the others, in its own file.
 	if(types_path)
 	{
-		// Then the header of types, in its own file.
-		if(!freopen(types_path, "w", stdout))
+		if(!print_to_file(types_path))
 		{
-			fprintf(stderr, "ERROR: could not open %s for writing\n", types_path);
 			return 1;
 		}
 		generate_declared_types_header(declared_side);
 	}
 	if(sizes_path)
 	{
-		// And the header of sizes, in its own file.
-		if(!freopen(sizes_output_path, "w", stdout))
+		if(!print_to_file(sizes_output_path))
 		{
-			fprintf(stderr, "ERROR: could not open %s for writing\n", sizes_output_path);
 			return 1;
 		}
 		generate_config_sizes_header(sizes_path);
+	}
+	if(callbacks_path)
+	{
+		if(!print_to_file(callbacks_path))
+		{
+			return 1;
+		}
+		generate_callbacks(declared_side);
+	}
+	if(api_path)
+	{
+		if(!print_to_file(api_path))
+		{
+			return 1;
+		}
+		generate_api_functions();
+		if(!print_to_file(api_names_path))
+		{
+			return 1;
+		}
+		generate_api_names();
+	}
+	if(subsystem_types_path)
+	{
+		if(!print_to_file(subsystem_types_path))
+		{
+			return 1;
+		}
+		generate_subsystems(false);
+		if(!print_to_file(subsystem_table_path))
+		{
+			return 1;
+		}
+		generate_subsystems(true);
 	}
 	
 	fclose(stdout);

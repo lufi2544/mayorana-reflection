@@ -10,6 +10,7 @@
 #define MY_ENUM(...)
 #define MY_PROPERTY(...)
 #define MY_FUNCTION(...)
+#define MY_GAME_API(...)
 
 
 struct member_definition

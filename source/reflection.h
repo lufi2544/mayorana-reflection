@@ -49,6 +49,7 @@ enum enum_declared_kind
 	DeclaredKind_None,
 	DeclaredKind_Component, // data in an actor
 	DeclaredKind_DataAsset, // data in its own file (a game's only)
+	DeclaredKind_GameMode,  // the state of a game mode (a game's only): not reflected, its members are nobody's business
 };
 
 /* Whose types the header of types (-t) writes: their names and numbers. */
@@ -98,6 +99,50 @@ struct function_node
 
 function_node *first_function_node = 0;
 function_node *last_function_node = 0;
+
+/* What a MY_STRUCT( ... ) or a MY_ENUM( ... ) says between its parentheses. */
+#define CALLBACKS_MAX 8
+struct reflection_params
+{
+	u32 flags;           // type_flag
+	u32 declared_kind;   // enum_declared_kind
+	char *declared_name; // its word in the files
+	char *callbacks[CALLBACKS_MAX]; // Callbacks=(Begin, Update): the ones it asks for
+	u32 callback_count;
+	bool b_subsystems;   // MY_ENUM(Subsystems): each value is a subsystem of the engine
+	char *given;         // Given=Config: the one the engine starts by itself
+};
+
+/* A struct whose functions the engine calls by themselves (-c), and every game mode. */
+struct callbacks_node
+{
+	char *struct_name;
+	u32 declared_kind;
+	char *declared_name;
+	char *callbacks[CALLBACKS_MAX];
+	u32 callback_count;
+
+	callbacks_node *next;
+};
+
+callbacks_node *first_callbacks_node = 0;
+callbacks_node *last_callbacks_node = 0;
+
+/* A function marked MY_GAME_API(): the game may call it. */
+struct api_function_node
+{
+	char *return_type;
+	char *name;
+	char *parameters; // with its parentheses, in one line
+
+	api_function_node *next;
+};
+
+api_function_node *first_api_function_node = 0; // sorted by name: the list does not depend on the order of the files
+
+struct meta_node;
+meta_node *g_subsystems_node = 0; // the enum marked MY_ENUM(Subsystems)
+char *g_subsystem_given = 0;      // its Given=
 
 // Errors found while parsing. The tool returns a non zero exit code if any, so the build stops.
 u32 g_reflection_error_count = 0;
@@ -229,13 +274,51 @@ require_token(tokenizer *_tokenizer, enum_token_type _type)
 }
 
 
-/** What MY_STRUCT( ... ) says, up to its ')': "CustomPrinter" (a flag), "Component=<Name>" or "DataAsset=<Name>" (the type it declares),
- * separated by commas. The struct's name is not read yet: the errors say the parameter. */
-internal_f void
-parse_reflection_params(tokenizer *_tokenizer, u32 *flags, u32 *declared_kind, char **declared_name)
+/** The text of a token, on its own: the token points into the file's text, that goes. */
+internal_f char*
+copy_token_text(token _token)
 {
-	*declared_kind = DeclaredKind_None;
-	*declared_name = 0;
+	char *text = (char*)malloc(_token.text_len + 1);
+	memcpy(text, _token.text, _token.text_len);
+	text[_token.text_len] = 0;
+	return text;
+}
+
+/** "=(Begin, Update)", after the word Callbacks. False if it is not that. */
+internal_f bool
+parse_callbacks(tokenizer *_tokenizer, reflection_params *params)
+{
+	if((get_token(_tokenizer).type != Token_Equals) || (get_token(_tokenizer).type != Token_OpenParen))
+	{
+		return false;
+	}
+	for(;;)
+	{
+		token word_token = get_token(_tokenizer);
+		if((word_token.type != Token_Identifier) || (params->callback_count == CALLBACKS_MAX))
+		{
+			return false;
+		}
+		params->callbacks[params->callback_count++] = copy_token_text(word_token);
+		token after_token = get_token(_tokenizer);
+		if(after_token.type == Token_CloseParen)
+		{
+			return true;
+		}
+		if(after_token.type != Token_Coma)
+		{
+			return false;
+		}
+	}
+}
+
+/** What MY_STRUCT( ... ) says, up to its ')', separated by commas: "CustomPrinter" (a flag); "Component=<Name>", "DataAsset=<Name>" or
+ * "GameMode=<Name>" (the type it declares); "Callbacks=(<Word>, ...)" (its functions that the engine calls). And MY_ENUM( ... ):
+ * "Subsystems", "Given=<Name>". The struct's name is not read yet: the errors say the parameter. */
+internal_f void
+parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
+{
+	*params = {};
 	for(;;)
 	{
 		// The end of the parameters; the commas between them say nothing.
@@ -252,15 +335,30 @@ parse_reflection_params(tokenizer *_tokenizer, u32 *flags, u32 *declared_kind, c
 
 		// Each parameter by its name; one the tool does not know is an error, not something silently ignored.
 		u32 kind = token_equals(this_token, "Component") ? DeclaredKind_Component :
-		           token_equals(this_token, "DataAsset") ? DeclaredKind_DataAsset : DeclaredKind_None;
+		           token_equals(this_token, "DataAsset") ? DeclaredKind_DataAsset :
+		           token_equals(this_token, "GameMode") ? DeclaredKind_GameMode : DeclaredKind_None;
+		bool b_given = token_equals(this_token, "Given");
 		if(token_equals(this_token, "CustomPrinter"))
 		{
-			(*flags) |= TypeFlag_HasCustomPrinter;
+			params->flags |= TypeFlag_HasCustomPrinter;
 		}
-		else if(kind != DeclaredKind_None)
+		else if(token_equals(this_token, "Subsystems"))
 		{
-			// "=<Name>": the word in the files, copied (the token points into the file's text). One type per struct. Only looked at
-			// until it is right: a missing name does not eat the ')' and the struct after it.
+			params->b_subsystems = true;
+		}
+		else if(token_equals(this_token, "Callbacks"))
+		{
+			if(!parse_callbacks(_tokenizer, params))
+			{
+				fprintf(stderr, "ERROR: Callbacks= is a list: Callbacks=(Begin, Update)\n");
+				g_reflection_error_count++;
+				return;
+			}
+		}
+		else if((kind != DeclaredKind_None) || b_given)
+		{
+			// "=<Name>": the word in the files, copied. One type per struct. Only looked at until it is right: a missing name does not eat
+			// the ')' and the struct after it.
 			tokenizer peek = *_tokenizer;
 			token equals_token = get_token(&peek);
 			token name_token = get_token(&peek);
@@ -271,16 +369,20 @@ parse_reflection_params(tokenizer *_tokenizer, u32 *flags, u32 *declared_kind, c
 				continue;
 			}
 			*_tokenizer = peek;
-			if(*declared_kind != DeclaredKind_None)
+			if(b_given)
 			{
-				fprintf(stderr, "ERROR: MY_STRUCT(...) declares two types (%s and %.*s): one per struct\n", *declared_name,
+				params->given = copy_token_text(name_token);
+				continue;
+			}
+			if(params->declared_kind != DeclaredKind_None)
+			{
+				fprintf(stderr, "ERROR: MY_STRUCT(...) declares two types (%s and %.*s): one per struct\n", params->declared_name,
 				        name_token.text_len, name_token.text);
 				g_reflection_error_count++;
 				continue;
 			}
-			*declared_kind = kind;
-			*declared_name = (char*)malloc(name_token.text_len + 1);
-			snprintf(*declared_name, name_token.text_len + 1, "%.*s", name_token.text_len, name_token.text);
+			params->declared_kind = kind;
+			params->declared_name = copy_token_text(name_token);
 		}
 		else
 		{
@@ -612,8 +714,10 @@ generate_enum_type_definition(tokenizer *_tokenizer, token enum_type_token, meta
 	char default_enum_type_size [3] = "u8";
 	if(!require_token(_tokenizer, Token_Colon))
 	{
-		// stderr: stdout is the generated code.
-		fprintf(stderr, "Found the ENUM: \"%.*s\" without the type definition, adding u8 as default; \n", enum_type_token.text_len, enum_type_token.text);		
+		// Its first value would be lost, and its size is not ours to guess.
+		fprintf(stderr, "ERROR: the enum %.*s needs its type: enum %.*s : u32\n", enum_type_token.text_len, enum_type_token.text,
+		        enum_type_token.text_len, enum_type_token.text);
+		g_reflection_error_count++;
 		b_default_enum_size = true;
 		
 		
@@ -745,16 +849,66 @@ parse_enum(tokenizer *this_tokenizer)
 
 
 
+/** In the order they are parsed. A game mode's word is only its own. */
+internal_f void
+add_callbacks_node(char *struct_name, reflection_params *params)
+{
+	callbacks_node *node = (callbacks_node*)malloc(sizeof(callbacks_node));
+	*node = {};
+	node->struct_name = struct_name;
+	node->declared_kind = params->declared_kind;
+	node->declared_name = params->declared_name;
+	node->callback_count = params->callback_count;
+	for(u32 idx = 0;
+		idx < params->callback_count;
+		++idx)
+	{
+		node->callbacks[idx] = params->callbacks[idx];
+	}
+	for(callbacks_node *other = first_callbacks_node;
+		other;
+		other = other->next)
+	{
+		if((node->declared_kind == DeclaredKind_GameMode) && (other->declared_kind == DeclaredKind_GameMode) &&
+		   (strcmp(other->declared_name, node->declared_name) == 0))
+		{
+			fprintf(stderr, "ERROR: %s and %s both declare the game mode %s\n", other->struct_name, struct_name, node->declared_name);
+			g_reflection_error_count++;
+		}
+	}
+	if(last_callbacks_node)
+	{
+		last_callbacks_node->next = node;
+	}
+	else
+	{
+		first_callbacks_node = node;
+	}
+	last_callbacks_node = node;
+}
+
 // TODO: in the future we will set this to be serializable only the MY_PROPERTY() fields
 internal_f void
-parse_struct(tokenizer *_tokenizer, u32 type_flags, u32 declared_kind, char *declared_name)
+parse_struct(tokenizer *_tokenizer, reflection_params *params)
 {
 	token struct_type_token = get_token(_tokenizer);
+	u32 declared_kind = params->declared_kind;
+	char *declared_name = params->declared_name;
+
+	// Whose functions the engine calls.
+	if((params->callback_count > 0) || (declared_kind == DeclaredKind_GameMode))
+	{
+		add_callbacks_node(copy_token_text(struct_type_token), params);
+	}
+	if(declared_kind == DeclaredKind_GameMode)
+	{
+		return; // not reflected: only its name and its size are used
+	}
 	
 	
 	// Meta type enum generation
 	meta_node* new_meta_node = new meta_node();
-	new_meta_node->flags = type_flags;
+	new_meta_node->flags = params->flags;
 	new_meta_node->size_string = 0;
 	new_meta_node->next = 0;
 	new_meta_node->prev = current_meta_node;
@@ -814,26 +968,39 @@ parse_reflected(tokenizer *_tokenizer)
 	{
 		get_token(_tokenizer); // the '('
 
-		u32 flags = 0;
-		u32 declared_kind = DeclaredKind_None;
-		char *declared_name = 0;
-		parse_reflection_params(_tokenizer, &flags, &declared_kind, &declared_name);
+		reflection_params params = {};
+		parse_reflection_params(_tokenizer, &params);
 		
 		token type_token = get_token(_tokenizer);
 		
 		if(token_equals(type_token, "struct"))
 		{
-			parse_struct(_tokenizer, flags, declared_kind, declared_name);
+			if(params.b_subsystems || params.given)
+			{
+				fprintf(stderr, "ERROR: Subsystems and Given= are an enum's: MY_ENUM(Subsystems)\n");
+				g_reflection_error_count++;
+			}
+			parse_struct(_tokenizer, &params);
 			
 		}
 		else if(token_equals(type_token, "enum"))
 		{
-			if(declared_kind != DeclaredKind_None)
+			if(params.declared_kind != DeclaredKind_None)
 			{
-				fprintf(stderr, "ERROR: an enum cannot declare a type (%s): only a struct\n", declared_name);
+				fprintf(stderr, "ERROR: an enum cannot declare a type (%s): only a struct\n", params.declared_name);
+				g_reflection_error_count++;
+			}
+			if(params.callback_count > 0)
+			{
+				fprintf(stderr, "ERROR: an enum has no callbacks: only a struct\n");
 				g_reflection_error_count++;
 			}
 			parse_enum(_tokenizer);
+			if(params.b_subsystems)
+			{
+				g_subsystems_node = current_meta_node;
+				g_subsystem_given = params.given;
+			}
 		}
 		else
 		{			
@@ -1302,20 +1469,6 @@ generate_type_definition_table()
 	printf("};\n");
 }
 
-
-/////////////
-/// MY_FUNCTION(): the functions the blueprints can call
-
-/** A copy of a token's text, with its 0. */
-internal_f char*
-copy_token_text(token _token)
-{
-	char *text = (char*)malloc(_token.text_len + 1);
-	memcpy(text, _token.text, _token.text_len);
-	text[_token.text_len] = 0;
-	return text;
-}
-
 /** The comment that ends right above `at` (the lines of // or the block), in one line and ready to go between quotes; "" if there is none. */
 internal_f char*
 copy_comment_above(char *file_begin, char *at)
@@ -1596,6 +1749,88 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	last_function_node = function;
 }
 
+/** From after the MY_GAME_API token: "()" and the prototype it marks, kept by name. */
+internal_f void
+parse_api_function(tokenizer *_tokenizer)
+{
+	// The macro's own definition is not a mark.
+	tokenizer peek = *_tokenizer;
+	if((get_token(&peek).type != Token_OpenParen) || (get_token(&peek).type != Token_CloseParen))
+	{
+		return;
+	}
+	*_tokenizer = peek;
+
+	// "global_f actor_t* ActorManagerFindActor(": the name is the last word, what it returns the rest (but global_f).
+	char return_type[256] = {};
+	u32 return_length = 0;
+	token name_token = {};
+	token this_token = get_token(_tokenizer);
+	while((this_token.type == Token_Identifier) || (this_token.type == Token_Asterisk))
+	{
+		if(name_token.text && !token_equals(name_token, "global_f") && (return_length + name_token.text_len + 2 < sizeof(return_type)))
+		{
+			return_length += snprintf(return_type + return_length, sizeof(return_type) - return_length, "%s%.*s",
+			                          (return_length && (name_token.type == Token_Identifier)) ? " " : "", name_token.text_len, name_token.text);
+		}
+		name_token = this_token;
+		this_token = get_token(_tokenizer);
+	}
+	if((this_token.type != Token_OpenParen) || (name_token.type != Token_Identifier) || (return_length == 0))
+	{
+		fprintf(stderr, "ERROR: MY_GAME_API() is not before a function\n");
+		g_reflection_error_count++;
+		return;
+	}
+
+	// Its parameters as they are written, with a space where there is any.
+	char *begin = this_token.text;
+	u32 depth = 1;
+	while((depth > 0) && (this_token.type != Token_EndOfStream))
+	{
+		this_token = get_token(_tokenizer);
+		depth += (this_token.type == Token_OpenParen) ? 1 : 0;
+		depth -= (this_token.type == Token_CloseParen) ? 1 : 0;
+	}
+	u32 length = (u32)(this_token.text + 1 - begin);
+	char *parameters = (char*)malloc(length + 1);
+	u32 written = 0;
+	for(u32 idx = 0;
+		idx < length;
+		++idx)
+	{
+		if(!is_white_space(begin[idx]))
+		{
+			parameters[written++] = begin[idx];
+		}
+		else if(parameters[written - 1] != ' ')
+		{
+			parameters[written++] = ' ';
+		}
+	}
+	parameters[written] = 0;
+
+	// By name.
+	api_function_node *node = (api_function_node*)malloc(sizeof(api_function_node));
+	*node = {};
+	node->return_type = (char*)malloc(return_length + 1);
+	memcpy(node->return_type, return_type, return_length + 1);
+	node->name = copy_token_text(name_token);
+	node->parameters = parameters;
+	api_function_node **link = &first_api_function_node;
+	while(*link && (strcmp((*link)->name, node->name) < 0))
+	{
+		link = &(*link)->next;
+	}
+	if(*link && (strcmp((*link)->name, node->name) == 0))
+	{
+		fprintf(stderr, "ERROR: there are two MY_GAME_API called %s\n", node->name);
+		g_reflection_error_count++;
+	}
+	node->next = *link;
+	*link = node;
+}
+
 internal_f u32 
 gather_metadata_for_reflected(char *file)
 {
@@ -1639,6 +1874,10 @@ gather_metadata_for_reflected(char *file)
 				else if(token_equals(this_token, "MY_FUNCTION"))
 				{
 					parse_function(&this_tokenizer, (char*)file_buffer.data, this_token.text);
+				}
+				else if(token_equals(this_token, "MY_GAME_API"))
+				{
+					parse_api_function(&this_tokenizer);
 				}
 			}break;
 			
@@ -2007,6 +2246,21 @@ generate_declared_types_header(u32 side)
 		printf("static_assert(GameType_End - GAME_TYPE_FIRST <= GAME_TYPES_MAX, \"Too many game types\");\n\n");
 	}
 
+	// The game's modes, by number.
+	bool b_modes = false;
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind == DeclaredKind_GameMode)
+		{
+			printf(b_modes ? "" : "enum enum_game_mode_type\n{\n\tGameModeType_None,\n");
+			printf("\tGameModeType_%s,\n", node->declared_name);
+			b_modes = true;
+		}
+	}
+	printf(b_modes ? "\n\tGameModeType_Num\n};\n\n" : "");
+
 	// Each struct by the name of its type: what the macros that find a component or get an asset cast to.
 	for(meta_node *node = first_parsed_meta_node();
 		node;
@@ -2070,6 +2324,332 @@ generate_declared_types_table(u32 side)
 	}
 	printf("};\n");
 	printf("static_assert((ArrayCount(k_game_types)) == GameType_End - GAME_TYPE_FIRST, \"One row per game type\");\n");
+}
+
+
+/////////////
+/// The callbacks (-c): what the engine calls of a component or of a game mode, asked for with Callbacks=(...)
+
+/* The words of each kind of struct, in the order of its table's columns, and what the functions get before their own struct. */
+struct callbacks_kind
+{
+	u32 side;          // enum_declared_side
+	u32 declared_kind; // enum_declared_kind
+	char *what;        // for the errors
+	char *words[CALLBACKS_MAX];
+	char *context_parameters; // of their prototype and their bridge, "" = none
+	char *context_arguments;
+	char *first_has_none;     // this word's function gets only its struct; 0 = all get the context
+	char *suffix;             // between the word of the struct and On: "BattleModeOnBegin"
+};
+
+global const callbacks_kind k_callbacks_kinds[] =
+{
+	{ DeclaredSide_Engine, DeclaredKind_Component, "a component of the engine", { "Init", "Attached", "Transform", "Changed", "Destroy" },
+	  "engine_shared_data_t *shared_data, actor_t *actor, ", "shared_data, actor, ", "Init", "" },
+	{ DeclaredSide_Game, DeclaredKind_Component, "a component of a game", { "Begin", "Update", "End" },
+	  "engine_context_t *context, ", "context, ", 0, "" },
+	{ DeclaredSide_Game, DeclaredKind_GameMode, "a game mode", { "Begin", "Update", "End" },
+	  "game_mode_frame_t *frame, ", "frame, ", 0, "Mode" },
+};
+
+internal_f callbacks_kind*
+find_callbacks_kind(u32 side, u32 declared_kind)
+{
+	for(u32 idx = 0;
+		idx < ArrayCount(k_callbacks_kinds);
+		++idx)
+	{
+		if((k_callbacks_kinds[idx].side == side) && (k_callbacks_kinds[idx].declared_kind == declared_kind))
+		{
+			return (callbacks_kind*)&k_callbacks_kinds[idx];
+		}
+	}
+	return 0;
+}
+
+internal_f bool
+has_callback(callbacks_node *node, char *word)
+{
+	for(u32 idx = 0;
+		idx < node->callback_count;
+		++idx)
+	{
+		if(strcmp(node->callbacks[idx], word) == 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/** With everything parsed: each word is one of its kind's, once, and there is a file for them. Errors to stderr; the count of them. */
+internal_f u32
+check_callbacks(u32 side, bool b_has_file)
+{
+	u32 error_count = 0;
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		if(!b_has_file)
+		{
+			fprintf(stderr, "ERROR: %s has callbacks, but the tool was not asked for their file (-c)\n", node->struct_name);
+			++error_count;
+			continue;
+		}
+		callbacks_kind *kind = find_callbacks_kind(side, node->declared_kind);
+		if(!kind)
+		{
+			fprintf(stderr, "ERROR: %s: only a component, or a game mode of a game, has callbacks\n", node->struct_name);
+			++error_count;
+			continue;
+		}
+		for(u32 idx = 0;
+			idx < node->callback_count;
+			++idx)
+		{
+			bool b_known = false;
+			for(u32 word = 0;
+				(word < CALLBACKS_MAX) && kind->words[word];
+				++word)
+			{
+				b_known = b_known || (strcmp(kind->words[word], node->callbacks[idx]) == 0);
+			}
+			for(u32 other = 0;
+				other < idx;
+				++other)
+			{
+				if(strcmp(node->callbacks[other], node->callbacks[idx]) == 0)
+				{
+					fprintf(stderr, "ERROR: %s asks for %s twice\n", node->struct_name, node->callbacks[idx]);
+					++error_count;
+				}
+			}
+			if(!b_known)
+			{
+				fprintf(stderr, "ERROR: %s: %s is not a callback of %s:", node->struct_name, node->callbacks[idx], kind->what);
+				for(u32 word = 0;
+					(word < CALLBACKS_MAX) && kind->words[word];
+					++word)
+				{
+					fprintf(stderr, " %s", kind->words[word]);
+				}
+				fprintf(stderr, "\n");
+				++error_count;
+			}
+		}
+	}
+	return error_count;
+}
+
+/** The rows of a kind: its number, what `extra` says, and a bridge or 0 per word. */
+internal_f void
+generate_callbacks_rows(u32 side, callbacks_kind *kind, char *number_prefix, bool b_size)
+{
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind != kind->declared_kind)
+		{
+			continue;
+		}
+		printf("\t{ %s%s", number_prefix, node->declared_name);
+		if(b_size)
+		{
+			printf(", sizeof(%s)", node->struct_name);
+		}
+		for(u32 word = 0;
+			(word < CALLBACKS_MAX) && kind->words[word];
+			++word)
+		{
+			if(has_callback(node, kind->words[word]))
+			{
+				printf(", %s%sOn%s_Generated", node->declared_name, kind->suffix, kind->words[word]);
+			}
+			else
+			{
+				printf(", 0");
+			}
+		}
+		printf(" },\n");
+	}
+}
+
+internal_f bool
+has_callbacks_of(u32 declared_kind)
+{
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind == declared_kind)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+/** The file of callbacks, to stdout: for each one, the prototype of the function somebody writes, and the one the engine calls, that gives
+ * it its struct with its type; then the tables. A table without rows is not written. */
+internal_f void
+generate_callbacks(u32 side)
+{
+	printf("/* GENERATED by mayorana-reflection (-c). Do not edit: it is rebuilt on every build.\n"
+	       " * A function that is not written, or not with these parameters, does not build: it says which one. */\n");
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		callbacks_kind *kind = find_callbacks_kind(side, node->declared_kind);
+		for(u32 word = 0;
+			(word < CALLBACKS_MAX) && kind->words[word];
+			++word)
+		{
+			if(!has_callback(node, kind->words[word]))
+			{
+				continue;
+			}
+			bool b_context = !kind->first_has_none || (strcmp(kind->first_has_none, kind->words[word]) != 0);
+			char *parameters = b_context ? kind->context_parameters : (char*)"";
+			char *arguments = b_context ? kind->context_arguments : (char*)"";
+			printf("\nstatic void %s%sOn%s(%s%s *data);\n", node->declared_name, kind->suffix, kind->words[word], parameters, node->struct_name);
+			printf("static void\n%s%sOn%s_Generated(%svoid *data)\n{\n\t%s%sOn%s(%s(%s*)data);\n}\n", node->declared_name, kind->suffix,
+			       kind->words[word], parameters, node->declared_name, kind->suffix, kind->words[word], arguments, node->struct_name);
+		}
+	}
+
+	callbacks_kind *components = find_callbacks_kind(side, DeclaredKind_Component);
+	if(has_callbacks_of(DeclaredKind_Component))
+	{
+		bool b_engine = (side == DeclaredSide_Engine);
+		printf("\nstatic const %s[] =\n{\n", b_engine ? "component_type_callbacks_t k_component_type_callbacks" :
+		                                               "component_play_callbacks_t k_game_component_callbacks");
+		generate_callbacks_rows(side, components, (char*)(b_engine ? "ComponentType_" : "GameType_"), false);
+		printf("};\n");
+	}
+	if(has_callbacks_of(DeclaredKind_GameMode))
+	{
+		printf("\nstatic const game_mode_type_desc_t k_game_mode_types[] =\n{\n");
+		for(callbacks_node *node = first_callbacks_node;
+			node;
+			node = node->next)
+		{
+			if(node->declared_kind == DeclaredKind_GameMode)
+			{
+				printf("\t{ GameModeType_%s, \"%s\" },\n", node->declared_name, node->declared_name);
+			}
+		}
+		printf("};\n\nstatic const game_mode_callbacks_desc_t k_game_mode_callbacks[] =\n{\n");
+		generate_callbacks_rows(side, find_callbacks_kind(side, DeclaredKind_GameMode), (char*)"GameModeType_", true);
+		printf("};\n");
+	}
+}
+
+
+/////////////
+/// The functions the game may call (-a): MY_GAME_API()
+
+/** Their list, to stdout: a line each, and a number that is another one if any name or signature changes. */
+internal_f void
+generate_api_functions()
+{
+	printf("/* GENERATED by mayorana-reflection (-a). Do not edit: it is rebuilt on every build. */\n\n");
+	u32 fingerprint = 2166136261u; // FNV-1a
+	for(api_function_node *node = first_api_function_node;
+		node;
+		node = node->next)
+	{
+		char *texts[] = { node->return_type, node->name, node->parameters };
+		for(u32 idx = 0;
+			idx < ArrayCount(texts);
+			++idx)
+		{
+			for(char *at = texts[idx];
+				*at;
+				++at)
+			{
+				fingerprint = (fingerprint ^ (u8)*at) * 16777619u;
+			}
+		}
+		printf("ENGINE_API(%s, %s, %s)\n", node->return_type, node->name, node->parameters);
+	}
+	printf("\n#define ENGINE_API_FINGERPRINT 0x%08xu\n", fingerprint);
+}
+
+/** Their names in the game, to stdout. */
+internal_f void
+generate_api_names()
+{
+	printf("/* GENERATED by mayorana-reflection (-a). Do not edit: it is rebuilt on every build. */\n\n");
+	for(api_function_node *node = first_api_function_node;
+		node;
+		node = node->next)
+	{
+		printf("#define %s g_engine_api->%s\n", node->name, node->name);
+	}
+}
+
+
+/////////////
+/// The subsystems (-u): MY_ENUM(Subsystems)
+
+/** "AssetRegistry" -> "asset_registry", or with spaces, for people. */
+internal_f void
+subsystem_snake_name(char *name, char separator, char *out)
+{
+	for(char *at = name;
+		*at;
+		++at)
+	{
+		bool b_upper = (*at >= 'A') && (*at <= 'Z');
+		if(b_upper && (at != name))
+		{
+			*out++ = separator;
+		}
+		*out++ = b_upper ? (char)(*at - 'A' + 'a') : *at;
+	}
+	*out = 0;
+}
+
+/** Each value of the enum but its _Num, without its prefix: into the types (their structs and typedefs) or their table. To stdout. */
+internal_f void
+generate_subsystems(bool b_table)
+{
+	printf("/* GENERATED by mayorana-reflection (-u). Do not edit: it is rebuilt on every build. */\n\n");
+	printf(b_table ? "// The inits have their own type first: the cast to subsystem_init_t is here.\nstatic const subsystem_desc_t k_subsystems[] =\n{\n" : "");
+	for(member_node *member = g_subsystems_node->member;
+		member;
+		member = member->next)
+	{
+		char *underscore = strchr(member->name, '_');
+		char *name = underscore ? underscore + 1 : member->name;
+		if(strcmp(name, "Num") == 0)
+		{
+			continue;
+		}
+		char snake[256];
+		char spaced[256];
+		subsystem_snake_name(name, '_', snake);
+		subsystem_snake_name(name, ' ', spaced);
+		bool b_given = g_subsystem_given && (strcmp(g_subsystem_given, name) == 0);
+		if(!b_table)
+		{
+			printf("struct %s_t;\ntypedef %s_t subsystem_%s_t;\n", snake, snake, name);
+		}
+		else if(b_given)
+		{
+			printf("\t{ %s, \"%s\", sizeof(%s_t), enum_memory_sandbox_num, 0 },\n", member->name, spaced, snake);
+		}
+		else
+		{
+			printf("\t{ %s, \"%s\", sizeof(%s_t), enum_memory_sandbox_%s, (subsystem_init_t*)%sInit },\n", member->name, spaced, snake, snake,
+			       name);
+		}
+	}
+	printf(b_table ? "};\n" : "");
 }
 
 
