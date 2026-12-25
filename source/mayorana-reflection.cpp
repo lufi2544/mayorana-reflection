@@ -14,6 +14,9 @@
  * k_blueprint_functions_reflected (the engine's) or k_game_functions, whose code is apart: k_game_function_code. With
  * REFLECTION_ONLY_FUNCTIONS defined, whoever includes the output gets only what the functions need to be called (their structs, the events'
  * bodies, the bridges): the tests, that compile the game's code but have the engine's reflection.
+ * Its pointers are put by whoever calls it: engine_shared_data_t, actor_t, a component, the state of a game mode (MY_STRUCT(GameMode=...)) and the
+ * game's, MY_STRUCT(GameState). An event may be of a component or a Data Asset (Class=Unit) and have its own code before the blueprints'
+ * (Implementation: somebody writes <name>_Implementation).
  * With -t, the types the structs declare (MY_STRUCT(Component=Health), MY_STRUCT(DataAsset=Dialog)): their enum and names in types.h, and
  * their rows at the end of the output; engine or game says whose (their names and numbers). Without it, declaring a type is an error.
  * With -s, the file of sizes ("sizes { UNIT_CARDS_MAX 8 }"): a #define per size in sizes.h, and every MY_PROPERTY(ConfigSize) array has to
@@ -140,7 +143,7 @@ int main(int arg_num, char** args)
 	}
 	
 	g_reflection_error_count += check_declared_types(declared_side);
-	g_reflection_error_count += check_functions();
+	g_reflection_error_count += check_functions(declared_side);
 	g_reflection_error_count += check_callbacks(declared_side, callbacks_path != 0);
 	if(subsystem_types_path && !g_subsystems_node)
 	{
@@ -180,7 +183,7 @@ int main(int arg_num, char** args)
 		generate_declared_types_table(declared_side);
 	}
 	printf("\n#endif // REFLECTION_ONLY_FUNCTIONS\n");
-	generate_function_events();
+	generate_function_events(declared_side);
 	generate_function_bridges(declared_side);
 	printf("\n#ifndef REFLECTION_ONLY_FUNCTIONS\n");
 	generate_functions_table(declared_side);
