@@ -182,6 +182,7 @@ struct reflection_params
 	u32 import_word_count;            // 0 = it is made from no text
 	bool b_subsystems;   // MY_ENUM(Subsystems): each value is a subsystem of the engine
 	char *given;         // Given=Config: the one the engine starts by itself
+	bool b_default;      // MY_STRUCT(GameMode=Explore, Default): the mode of a level that says none
 };
 
 /* A struct whose functions the engine calls by themselves (-c), and every game mode. */
@@ -193,6 +194,7 @@ struct callbacks_node
 	char *declared_name;
 	char *callbacks[CALLBACKS_MAX];
 	u32 callback_count;
+	bool b_default; // a game mode: the one of a level that says none
 
 	callbacks_node *next;
 };
@@ -498,6 +500,10 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 			params->declared_kind = DeclaredKind_GameState;
 			params->declared_name = (char*)"GameState";
 		}
+		else if(token_equals(this_token, "Default"))
+		{
+			params->b_default = true;
+		}
 		else if(token_equals(this_token, "Subsystems"))
 		{
 			params->b_subsystems = true;
@@ -548,7 +554,7 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 		}
 		else
 		{
-			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_STRUCT parameter \"%.*s\" (Component=, DataAsset=, GameMode=, GameState, Callbacks=(), Import=(), CustomPrinter)",
+			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_STRUCT parameter \"%.*s\" (Component=, DataAsset=, GameMode=, GameState, Default, Callbacks=(), Import=(), CustomPrinter)",
 			             this_token.text_len, this_token.text);
 			skip_unknown_value(_tokenizer);
 		}
@@ -1024,6 +1030,7 @@ add_callbacks_node(char *struct_name, reflection_params *params)
 	node->declared_kind = params->declared_kind;
 	node->declared_name = params->declared_name;
 	node->callback_count = params->callback_count;
+	node->b_default = params->b_default;
 	for(u32 idx = 0;
 		idx < params->callback_count;
 		++idx)
@@ -1064,6 +1071,12 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	{
 		report_error(tokenizer_place(_tokenizer), (char*)"%.*s has Import=, and it is not a Data Asset: only MY_STRUCT(DataAsset=...) is made from a text",
 		        struct_type_token.text_len, struct_type_token.text);
+	}
+
+	if(params->b_default && (declared_kind != DeclaredKind_GameMode))
+	{
+		report_error(tokenizer_place(_tokenizer), (char*)"%.*s is Default, and it is not a game mode: only MY_STRUCT(GameMode=...) is", struct_type_token.text_len,
+		             struct_type_token.text);
 	}
 
 	// The state of the game: only its name is used, by the functions that ask for it.
@@ -2850,6 +2863,22 @@ functions_table_name(u32 side)
 	return (side == DeclaredSide_Engine) ? (char*)"k_blueprint_functions_reflected" : (char*)"k_game_functions";
 }
 
+/** Whether a blueprint can call something: the events are only heard. */
+internal_f bool
+has_called_functions()
+{
+	for(function_node *function = first_function_node;
+		function;
+		function = function->next)
+	{
+		if(!function->b_event)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 /** For each function, its bridge (it takes the parameters out of their struct and calls it: a function only known by its types while running
  * cannot be called in C++). To stdout, after the events. Nothing if there are none. */
 internal_f void
@@ -2900,7 +2929,7 @@ generate_function_bridges(u32 side)
 		printf(function->b_question ? ");\n}\n" : ");\n\treturn true;\n}\n");
 	}
 
-	if(side != DeclaredSide_Engine)
+	if((side != DeclaredSide_Engine) && has_called_functions())
 	{
 		printf("\nstatic const blueprint_function_code_t k_game_function_code[] =\n{\n");
 		for(function_node *function = first_function_node;
@@ -3063,6 +3092,22 @@ generate_declared_types_header(u32 side)
 	}
 }
 
+/** Whether some struct declares a type: a component or a Data Asset. */
+internal_f bool
+has_declared_types()
+{
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind != DeclaredKind_None)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 /** Their rows, to stdout, at the end of the reflection (after the MetaType_ and the structs). */
 internal_f void
 generate_declared_types_table(u32 side)
@@ -3094,6 +3139,12 @@ generate_declared_types_table(u32 side)
 				printf("static_assert(sizeof(%s) <= MAX_COMPONENT_SIZE, \"%s does not fit in a component slot\");\n", node->name, node->name);
 			}
 		}
+		return;
+	}
+
+	// A game without any has no table.
+	if(!has_declared_types())
+	{
 		return;
 	}
 
@@ -3374,6 +3425,174 @@ generate_callbacks(u32 side)
 	{
 		generate_text_imports();
 	}
+}
+
+/////////////
+/// The module (-p): what every game writes the same, with the project's name
+
+/** The mark of what this project's library gives to the engine: PROJECTPHOENIX_API of projectphoenix. */
+internal_f void
+make_project_mark(char *project, char *mark, u32 mark_size)
+{
+	u32 length = 0;
+	for(char *at = project;
+		*at && (length + 5 < mark_size);
+		++at)
+	{
+		char c = *at;
+		bool b_letter = ((c >= 'A') && (c <= 'Z')) || ((c >= 'a') && (c <= 'z')) || ((c >= '0') && (c <= '9'));
+		mark[length++] = ((c >= 'a') && (c <= 'z')) ? (char)(c - 'a' + 'A') : b_letter ? c : '_';
+	}
+	mark[length] = 0;
+	strcat(mark, "_API");
+}
+
+/** The mode of a level that says none: the one marked Default, or the only one. 0 = no modes, or not said. */
+internal_f callbacks_node*
+find_default_game_mode()
+{
+	callbacks_node *only = 0;
+	u32 mode_count = 0;
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind == DeclaredKind_GameMode)
+		{
+			if(node->b_default)
+			{
+				return node;
+			}
+			only = node;
+			++mode_count;
+		}
+	}
+	return (mode_count == 1) ? only : 0;
+}
+
+/** Of several game modes, exactly one is Default; and the project's name can be the one of a macro. */
+internal_f void
+check_module(char *project)
+{
+	if(!project[0] || ((project[0] >= '0') && (project[0] <= '9')))
+	{
+		fprintf(stderr, "ERROR: the project \"%s\" has to start with a letter: its code is called like it\n", project);
+		g_reflection_error_count++;
+	}
+	callbacks_node *chosen = find_default_game_mode();
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		if(node->declared_kind != DeclaredKind_GameMode)
+		{
+			continue;
+		}
+		if(!chosen)
+		{
+			report_error(node->place, (char*)"there are several game modes and none is the one of a level that says none: MY_STRUCT(GameMode=%s, Default)",
+			             node->declared_name);
+			return;
+		}
+		if((node != chosen) && node->b_default)
+		{
+			report_error(node->place, (char*)"%s and %s are both the Default game mode: there is only one", chosen->declared_name, node->declared_name);
+		}
+	}
+}
+
+/** The header: the project's mark. To stdout. */
+internal_f void
+generate_module_header(char *project)
+{
+	char mark[256];
+	make_project_mark(project, mark, sizeof(mark));
+	printf("/* GENERATED by mayorana-reflection (-p). Do not edit: it is rebuilt on every build.\n"
+	       " * What this project's library gives to the engine is marked %s: it is GAME_EXPORT (game_api.h), that knows how each compiler does it.\n"
+	       " * The names of the functions are the engine's (GameInit, GameUpdate...): it looks for the same ones in every project. */\n", mark);
+	printf("#undef %s // a project called \"My game\" would find the engine's own mark, MY_GAME_API()\n", mark);
+	printf("#define %s GAME_EXPORT\n", mark);
+}
+
+/** The code: what it says to the engine when it is loaded, with the tables it has, and what GameInit calls to register its code. To stdout. */
+internal_f void
+generate_module(char *project)
+{
+	char mark[256];
+	make_project_mark(project, mark, sizeof(mark));
+	bool b_modes = has_callbacks_of(DeclaredKind_GameMode);
+	bool b_components = has_callbacks_of(DeclaredKind_Component);
+	bool b_functions = first_function_node != 0;
+	bool b_imports = false;
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		b_imports = b_imports || node->import_extension;
+	}
+
+	printf("/* GENERATED by mayorana-reflection (-p). Do not edit: it is rebuilt on every build.\n"
+	       " * What every game writes the same: only the tables this one has. */\n");
+	printf("\n%s GAME_API_INFO(GameApiInfo)\n{\n\t*info = GameApiInfoOfThisBuild();\n}\n", mark);
+
+	// What it adds to the engine: only data.
+	printf("\n%s GAME_MODULE_DATA(GameModuleData)\n{\n", mark);
+	if(has_declared_types())
+	{
+		printf("\ttypes->types = (class_desc_t*)k_game_types;\n\ttypes->type_count = ArrayCount(k_game_types);\n");
+	}
+	printf("\ttypes->reflection = (type_definition**)all_type_definitions;\n\ttypes->reflection_count = ArrayCount(all_type_definitions);\n");
+	if(b_modes)
+	{
+		printf("\ttypes->game_modes = (game_mode_type_desc_t*)k_game_mode_types;\n\ttypes->game_mode_count = ArrayCount(k_game_mode_types);\n");
+		printf("\ttypes->game_mode_default = GameModeType_%s;\n", find_default_game_mode()->declared_name);
+	}
+	if(b_functions)
+	{
+		printf("\ttypes->functions = (blueprint_function_desc_t*)k_game_functions;\n\ttypes->function_count = ArrayCount(k_game_functions);\n");
+	}
+	printf("}\n");
+	if(b_imports)
+	{
+		printf("\n%s GAME_IMPORT_TEXT(GameImportText)\n{\n\tGAME_ENTRY(api);\n\treturn GameImportText_Generated(shared_data, import);\n}\n", mark);
+	}
+
+	// The modes' states share one block, one mode at a time: as big as the biggest.
+	if(b_modes)
+	{
+		printf("\nunion game_mode_states_t\n{\n\tu64 align;\n");
+		for(callbacks_node *node = first_callbacks_node;
+			node;
+			node = node->next)
+		{
+			if(node->declared_kind == DeclaredKind_GameMode)
+			{
+				printf("\tu8 %s[sizeof(%s)];\n", node->declared_name, node->struct_name);
+			}
+		}
+		printf("};\n");
+	}
+
+	// Its code, from GameInit.
+	printf("\n/** Its game modes, its components' callbacks and what its blueprints call. state = the game's, what its functions get. */\n");
+	printf("static void\nGameModuleRegister(game_memory_t *memory, engine_shared_data_t *shared_data, void *state)\n{\n");
+	if(b_modes)
+	{
+		printf("\tvoid *mode_memory = push_size(&memory->permanent, sizeof(game_mode_states_t));\n");
+		printf("\tGameModeManagerRegister(SUBSYSTEM(shared_data, GameModeManager), (game_mode_callbacks_desc_t*)k_game_mode_callbacks,\n"
+		       "\t                        ArrayCount(k_game_mode_callbacks), mode_memory, sizeof(game_mode_states_t), memory);\n");
+	}
+	if(b_components)
+	{
+		printf("\tComponentManagerRegister(SUBSYSTEM(shared_data, ComponentManager), (component_play_callbacks_t*)k_game_component_callbacks,\n"
+		       "\t                         ArrayCount(k_game_component_callbacks), memory);\n");
+	}
+	if(has_called_functions())
+	{
+		printf("\tBlueprintManagerRegister(SUBSYSTEM(shared_data, BlueprintManager), (blueprint_function_code_t*)k_game_function_code,\n"
+		       "\t                         ArrayCount(k_game_function_code), state);\n");
+	}
+	printf("}\n");
 }
 
 

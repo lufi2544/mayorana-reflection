@@ -11,6 +11,7 @@
  *     Component=Unit           data in an actor. The name is its word in the files and in the editor
  *     DataAsset=Quest          data in a file of its own
  *     GameMode=Battle          the state of a game mode: only its name is used, its members are not reflected
+ *     Default                  of a game mode: the one of a level that says none. With several modes, one has to say it
  *     GameState                the state of the whole game: the same. Only one
  *     Callbacks=(Begin, Update, End)   of a component or a game mode: the engine calls UnitOnUpdate (BattleModeOnUpdate). Without the word nobody calls it
  *     Import=(txt, dialogs)    of a Data Asset: it can be made from the .txt of data/dialogs/, that DialogImportText reads

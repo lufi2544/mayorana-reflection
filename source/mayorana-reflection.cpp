@@ -6,7 +6,8 @@
 #include "reflection.h"
 
 /* Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] [-c <callbacks.cpp>]
- *                            [-a <functions.h> <names.h>] [-u <types.h> <table.cpp>] <header1.h> [header2.h ...]
+ *                            [-a <functions.h> <names.h>] [-u <types.h> <table.cpp>] [-p <project> <mark.h> <module.cpp>]
+ *                            <header1.h> [header2.h ...]
  *
  * Parses the headers for MY_STRUCT / MY_ENUM / MY_PROPERTY / MY_FUNCTION and writes the generated metadata (meta_type enum,
  * member and type definitions, all_type_definitions table) to the output file.
@@ -26,6 +27,9 @@
  * TrapOnBegin and TrapOnUpdate, which somebody writes, and their row; MY_STRUCT(GameMode=Battle, Callbacks=(...)), the same with
  * BattleModeOnBegin, and the game's modes. Without it, asking for one is an error.
  * With -a, the functions marked MY_GAME_API(): their list, ENGINE_API(return type, name, (parameters)), and their names in the game.
+ * With -p, of a game: what every one writes the same, with the project's name. PROJECTPHOENIX_API in mark.h; in module.cpp, what it says to the engine when
+ * it is loaded (GameApiInfo, GameModuleData, GameImportText) and GameModuleRegister, that its GameInit calls. Only with the tables it has. Of several game
+ * modes, one is MY_STRUCT(GameMode=Explore, Default): the one of a level that says none.
  * With -u, the enum marked MY_ENUM(Subsystems): their types and their table.
  * Diagnostics go to stderr. Returns non zero on any error, so a build script can stop. */
 
@@ -33,7 +37,7 @@ internal_f void
 print_usage()
 {
 	fprintf(stderr, "Usage: mayorana-reflection -o <output.h> [-t <types.h> engine|game] [-s <sizes.config> <sizes.h>] [-c <callbacks.cpp>] "
-	        "[-a <functions.h> <names.h>] [-u <types.h> <table.cpp>] <header1.h> [header2.h ...]\n");
+	        "[-a <functions.h> <names.h>] [-u <types.h> <table.cpp>] [-p <project> <mark.h> <module.cpp>] <header1.h> [header2.h ...]\n");
 }
 
 /** The generators print to stdout: from here on, to this file. */
@@ -61,6 +65,9 @@ int main(int arg_num, char** args)
 	char *api_names_path = 0;
 	char *subsystem_types_path = 0;
 	char *subsystem_table_path = 0;
+	char *project = 0;
+	char *module_header_path = 0;
+	char *module_path = 0;
 	u32 declared_side = DeclaredSide_None;
 	u32 first_input = 0;
 	for(int idx = 1;
@@ -109,6 +116,13 @@ int main(int arg_num, char** args)
 			subsystem_table_path = args[idx + 2];
 			idx += 2;
 		}
+		else if((strcmp(args[idx], "-p") == 0) && (idx + 3 < arg_num))
+		{
+			project = args[idx + 1];
+			module_header_path = args[idx + 2];
+			module_path = args[idx + 3];
+			idx += 3;
+		}
 		else
 		{
 			first_input = idx;
@@ -116,7 +130,7 @@ int main(int arg_num, char** args)
 		}
 	}
 	
-	if(!output_path || (first_input == 0))
+	if(!output_path || (first_input == 0) || (project && ((declared_side != DeclaredSide_Game) || !callbacks_path)))
 	{
 		print_usage();
 		return 1;
@@ -147,6 +161,10 @@ int main(int arg_num, char** args)
 	check_member_types();
 	check_functions(declared_side);
 	check_callbacks(declared_side, callbacks_path != 0);
+	if(project)
+	{
+		check_module(project);
+	}
 	if(subsystem_types_path && !g_subsystems_node)
 	{
 		fprintf(stderr, "ERROR: no enum is marked MY_ENUM(Subsystems)\n");
@@ -227,6 +245,19 @@ int main(int arg_num, char** args)
 			return 1;
 		}
 		generate_api_names();
+	}
+	if(project)
+	{
+		if(!print_to_file(module_header_path))
+		{
+			return 1;
+		}
+		generate_module_header(project);
+		if(!print_to_file(module_path))
+		{
+			return 1;
+		}
+		generate_module(project);
 	}
 	if(subsystem_types_path)
 	{
