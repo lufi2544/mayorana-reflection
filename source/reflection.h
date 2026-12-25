@@ -118,6 +118,14 @@ struct function_asset_node
 	function_asset_node *next;
 };
 
+/* One of MY_FUNCTION(Required=(amount)): this parameter at zero is a mistake (MemberFlag_IsRequired). */
+struct function_required_node
+{
+	char *parameter;
+
+	function_required_node *next;
+};
+
 /* A function marked MY_FUNCTION(): a box of the blueprints. Its parameters are a reflected struct like any other, function_<name>_t, that
  * the tool writes (its meta_node goes in the list with the rest). */
 struct function_node
@@ -136,6 +144,7 @@ struct function_node
 	bool b_wait;            // MY_FUNCTION(Wait)
 	bool b_event;           // MY_FUNCTION(Event): the tool writes its body
 	function_asset_node *assets; // MY_FUNCTION(Assets=(dialog=Dialog))
+	function_required_node *required; // MY_FUNCTION(Required=(amount))
 	char *title;            // MY_FUNCTION(Title="Say a dialog"): how people read it; 0 = its name
 	u32 loaded_count;       // its pointers to Data Assets: they are the first members of its struct, a soft_asset_t each
 
@@ -211,6 +220,7 @@ global const flag_name MemberFlagNames[] =
 	{ MemberFlag_IsEnum, "MemberFlag_IsEnum" },
 	{ MemberFlag_IsEnumField, "MemberFlag_IsEnumField" },
 	{ MemberFlag_IsArray, "MemberFlag_IsArray" },
+	{ MemberFlag_IsRequired, "MemberFlag_IsRequired" },
 };
 
 global flag_name TypeFlagNames[] = 
@@ -473,7 +483,7 @@ tokenizer_move_to(tokenizer *_tokenizer, enum_token_type target_token)
 
 
 /** What MY_PROPERTY( ... ) says about its member, up to its ')': "enum" (a flag), "ConfigSize" (its array's size is in the file of
- * sizes), separated by commas. */
+ * sizes), "Required" (a flag: zero is a mistake), separated by commas. */
 internal_f void
 parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags, bool *b_config_size)
 {
@@ -499,6 +509,10 @@ parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags,
 		if(token_equals(this_token, "enum"))
 		{
 			(*member_flags) |= MemberFlag_IsEnum;
+		}
+		else if(token_equals(this_token, "Required"))
+		{
+			(*member_flags) |= MemberFlag_IsRequired;
 		}
 		else if(token_equals(this_token, "ConfigSize"))
 		{
@@ -1758,6 +1772,36 @@ parse_function_assets(tokenizer *_tokenizer, function_node *function)
 	}
 }
 
+/** "=(amount, times)", from after Required: the ones that cannot be zero. False if it is not that: nothing is eaten. */
+internal_f bool
+parse_function_required(tokenizer *_tokenizer, function_node *function)
+{
+	tokenizer peek = *_tokenizer;
+	if((get_token(&peek).type != Token_Equals) || (get_token(&peek).type != Token_OpenParen))
+	{
+		return false;
+	}
+	for(;;)
+	{
+		token parameter_token = get_token(&peek);
+		token after_token = get_token(&peek);
+		bool b_last = (after_token.type == Token_CloseParen);
+		if((parameter_token.type != Token_Identifier) || (!b_last && (after_token.type != Token_Coma)))
+		{
+			return false;
+		}
+		function_required_node *required = (function_required_node*)malloc(sizeof(function_required_node));
+		required->parameter = copy_token_text(parameter_token);
+		required->next = function->required;
+		function->required = required;
+		if(b_last)
+		{
+			*_tokenizer = peek;
+			return true;
+		}
+	}
+}
+
 /** From after the MY_FUNCTION token (at `macro_at` in the file): its parameters, and the prototype it marks. */
 internal_f void
 parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
@@ -1793,6 +1837,15 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 			if(!parse_function_assets(_tokenizer, function))
 			{
 				fprintf(stderr, "ERROR: Assets= is a list of parameters and their Data Asset: Assets=(dialog=Dialog)\n");
+				g_reflection_error_count++;
+				return;
+			}
+		}
+		else if(token_equals(this_token, "Required"))
+		{
+			if(!parse_function_required(_tokenizer, function))
+			{
+				fprintf(stderr, "ERROR: Required= is a list of parameters: Required=(amount)\n");
 				g_reflection_error_count++;
 				return;
 			}
@@ -2269,6 +2322,32 @@ check_function_assets(function_node *function)
 	return error_count;
 }
 
+/** What Required= says, put in its parameters. Errors to stderr; the count of them. */
+internal_f u32
+check_function_required(function_node *function)
+{
+	u32 error_count = 0;
+	for(function_required_node *required = function->required;
+		required;
+		required = required->next)
+	{
+		member_node *member = function->parameters ? function->parameters->member : 0;
+		while(member && (strcmp(member->name, required->parameter) != 0))
+		{
+			member = member->next;
+		}
+		if(!member || function->b_event)
+		{
+			fprintf(stderr, function->b_event ? "ERROR: %s: Required= says %s, and an event asks for nothing\n" :
+			        "ERROR: %s: Required= says %s, and it has no parameter by value called that\n", function->name, required->parameter);
+			++error_count;
+			continue;
+		}
+		member->flags |= MemberFlag_IsRequired;
+	}
+	return error_count;
+}
+
 /** The pointers of a function that is called by a blueprint. Errors to stderr; the count of them. */
 internal_f u32
 check_function_given(function_node *function)
@@ -2387,6 +2466,7 @@ check_functions(u32 side)
 	{
 		error_count += function->b_event ? check_event_given(function) : check_function_given(function);
 		error_count += check_function_assets(function);
+		error_count += check_function_required(function);
 		for(member_node *member = function->parameters ? function->parameters->member : 0;
 			member;
 			member = member->next)
