@@ -32,8 +32,16 @@ char* basic_meta_types [] =
 
 struct meta_node;
 
+/* Where something is written, for the errors: "source/game/battle/battle_units.h:12: ERROR: ...". */
+struct source_place
+{
+	char *file; // 0 = nowhere (what the tool makes itself)
+	u32 line;   // from 1
+};
+
 struct member_node
 {
+	source_place place;
 	char* type;
 	char* name;
 	u32 name_len;
@@ -67,6 +75,7 @@ enum enum_declared_side
 /// linked list to generate the ClassMeta_enum
 struct meta_node
 {
+	source_place place; // of its name
 	char* name;
 	member_node *member;
 	u32 declared_kind;   // enum_declared_kind
@@ -92,7 +101,7 @@ struct callbacks_node;
 enum enum_given_kind
 {
 	GivenKind_Unknown,    // nobody: an error
-	GivenKind_Call,       // blueprint_call_t: a Wait's only
+	GivenKind_Call,       // blueprint_call_t: a Latent's only
 	GivenKind_SharedData, // engine_shared_data_t
 	GivenKind_Actor,      // actor_t: the one its box is about
 	GivenKind_Component,  // MY_STRUCT(Component=...): that actor's
@@ -132,10 +141,12 @@ struct function_required_node
  * the tool writes (its meta_node goes in the list with the rest). */
 struct function_node
 {
+	source_place place;     // of its MY_FUNCTION
 	char *name;
 	char *help;             // the comment above it, in one line; "" = none
 	given_node *given;      // its pointers, in order: whoever calls it puts them (parse_function_parameters, check_functions)
-	char *class_name;       // MY_FUNCTION(Event, Class=Unit): the component or the Data Asset it is of; 0 = anybody's
+	u32 of_kind;            // MY_FUNCTION(Event, Component=Unit), (Event, DataAsset=Quest), (Event, GameMode=Battle): enum_declared_kind, None = any actor's
+	char *of_name;          // that name; 0 = of any game mode: (Event, GameMode)
 	meta_node *of_class;    // that struct; for the rest, its component (the pointer to one). Found when everything is parsed
 	callbacks_node *game_mode; // the mode whose state it asks for; 0 = none
 	bool b_actor;           // it asks for its actor
@@ -143,7 +154,7 @@ struct function_node
 	meta_node *parameters;  // its struct; 0 = it has none
 	bool b_question;        // it returns b32
 	char *result_type;      // it returns this, a value for the parameters of others; 0 = void, b32, or an event
-	bool b_wait;            // MY_FUNCTION(Wait)
+	bool b_latent;          // MY_FUNCTION(Latent)
 	bool b_event;           // MY_FUNCTION(Event): the tool writes its body
 	function_asset_node *assets; // MY_FUNCTION(Assets=(dialog=Dialog))
 	function_required_node *required; // MY_FUNCTION(Required=(amount))
@@ -161,6 +172,7 @@ function_node *last_function_node = 0;
 #define IMPORT_WORDS  2
 struct reflection_params
 {
+	source_place place;
 	u32 flags;           // type_flag
 	u32 declared_kind;   // enum_declared_kind
 	char *declared_name; // its word in the files
@@ -175,6 +187,7 @@ struct reflection_params
 /* A struct whose functions the engine calls by themselves (-c), and every game mode. */
 struct callbacks_node
 {
+	source_place place;
 	char *struct_name;
 	u32 declared_kind;
 	char *declared_name;
@@ -188,6 +201,7 @@ callbacks_node *first_callbacks_node = 0;
 callbacks_node *last_callbacks_node = 0;
 
 char *g_game_state_struct = 0; // the one marked MY_STRUCT(GameState), 0 = none
+source_place g_game_state_place = {};
 
 /* A function marked MY_GAME_API(): the game may call it. */
 struct api_function_node
@@ -271,7 +285,40 @@ struct token
 struct tokenizer
 {
 	char *at;
+	char *begin; // of the file
+	char *file;  // its path, as the tool was given it
 };
+
+/** Where the last token that was read is. */
+internal_f source_place
+tokenizer_place(tokenizer *_tokenizer)
+{
+	source_place place = { _tokenizer->file, 1 };
+	for(char *at = _tokenizer->begin;
+		at < _tokenizer->at;
+		++at)
+	{
+		place.line += ((at[0] == '\n') && (at + 1 < _tokenizer->at)) ? 1 : 0;
+	}
+	return place;
+}
+
+/** An error, to stderr: where, and what. The tool generates nothing and the build stops (g_reflection_error_count). */
+internal_f void
+report_error(source_place place, char *format, ...)
+{
+	if(place.file)
+	{
+		fprintf(stderr, "%s:%u: ", place.file, place.line);
+	}
+	fprintf(stderr, "ERROR: ");
+	va_list arguments;
+	va_start(arguments, format);
+	vfprintf(stderr, format, arguments);
+	va_end(arguments);
+	fprintf(stderr, "\n");
+	g_reflection_error_count++;
+}
 
 inline bool 
 is_white_space(char c)
@@ -374,6 +421,44 @@ parse_words(tokenizer *_tokenizer, char **words, u32 max, u32 *count)
 	}
 }
 
+/** What goes with a parameter the tool does not know, "=Something" or "=(a, b)": said already with its name, once is enough. */
+internal_f void
+skip_unknown_value(tokenizer *_tokenizer)
+{
+	tokenizer peek = *_tokenizer;
+	if(get_token(&peek).type != Token_Equals)
+	{
+		return;
+	}
+	token value_token = get_token(&peek);
+	if(value_token.type == Token_CloseParen)
+	{
+		return; // "=)": the end of the mark, not of a list
+	}
+	bool b_list = (value_token.type == Token_OpenParen);
+	while(b_list && *peek.at)
+	{
+		b_list = (get_token(&peek).type != Token_CloseParen);
+	}
+	*_tokenizer = peek;
+}
+
+/** The words that say what a struct is, MY_STRUCT(Component=Unit), and whose an event is, MY_FUNCTION(Event, Component=Unit): enum_declared_kind. */
+internal_f u32
+declared_kind_of_word(token _token)
+{
+	return token_equals(_token, "Component") ? DeclaredKind_Component :
+	       token_equals(_token, "DataAsset") ? DeclaredKind_DataAsset :
+	       token_equals(_token, "GameMode") ? DeclaredKind_GameMode : DeclaredKind_None;
+}
+
+/** The same the other way round, for the errors. */
+internal_f char*
+declared_kind_word(u32 kind)
+{
+	return (char*)((kind == DeclaredKind_Component) ? "Component" : (kind == DeclaredKind_DataAsset) ? "DataAsset" : "GameMode");
+}
+
 /** What MY_STRUCT( ... ) says, up to its ')', separated by commas: "CustomPrinter" (a flag); "Component=<Name>", "DataAsset=<Name>" or
  * "GameMode=<Name>" (the type it declares); "Callbacks=(<Word>, ...)" (its functions that the engine calls);
  * "Import=(<extension>, <folder>)" (the texts it can be made from). And MY_ENUM( ... ):
@@ -382,6 +467,7 @@ internal_f void
 parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 {
 	*params = {};
+	params->place = tokenizer_place(_tokenizer);
 	for(;;)
 	{
 		// The end of the parameters; the commas between them say nothing.
@@ -397,9 +483,7 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 		}
 
 		// Each parameter by its name; one the tool does not know is an error, not something silently ignored.
-		u32 kind = token_equals(this_token, "Component") ? DeclaredKind_Component :
-		           token_equals(this_token, "DataAsset") ? DeclaredKind_DataAsset :
-		           token_equals(this_token, "GameMode") ? DeclaredKind_GameMode : DeclaredKind_None;
+		u32 kind = declared_kind_of_word(this_token);
 		bool b_given = token_equals(this_token, "Given");
 		if(token_equals(this_token, "CustomPrinter"))
 		{
@@ -409,8 +493,7 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 		{
 			if(params->declared_kind != DeclaredKind_None)
 			{
-				fprintf(stderr, "ERROR: MY_STRUCT(...) declares two types (%s and GameState): one per struct\n", params->declared_name);
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"MY_STRUCT(...) declares two types (%s and GameState): one per struct", params->declared_name);
 			}
 			params->declared_kind = DeclaredKind_GameState;
 			params->declared_name = (char*)"GameState";
@@ -423,8 +506,7 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 		{
 			if(!parse_words(_tokenizer, params->callbacks, CALLBACKS_MAX, &params->callback_count))
 			{
-				fprintf(stderr, "ERROR: Callbacks= is a list: Callbacks=(Begin, Update)\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"Callbacks= is a list: Callbacks=(Begin, Update)");
 				return;
 			}
 		}
@@ -433,8 +515,7 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 			if(!parse_words(_tokenizer, params->import_words, IMPORT_WORDS, &params->import_word_count) ||
 			   (params->import_word_count != IMPORT_WORDS))
 			{
-				fprintf(stderr, "ERROR: Import= is the extension of the texts and their folder in data/: Import=(txt, dialogs)\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"Import= is the extension of the texts and their folder in data/: Import=(txt, dialogs)");
 				return;
 			}
 		}
@@ -447,8 +528,7 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 			token name_token = get_token(&peek);
 			if((equals_token.type != Token_Equals) || (name_token.type != Token_Identifier))
 			{
-				fprintf(stderr, "ERROR: MY_STRUCT(%.*s=...) needs the name of the type after the '='\n", this_token.text_len, this_token.text);
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"MY_STRUCT(%.*s=...) needs the name of the type after the '='", this_token.text_len, this_token.text);
 				continue;
 			}
 			*_tokenizer = peek;
@@ -459,9 +539,8 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 			}
 			if(params->declared_kind != DeclaredKind_None)
 			{
-				fprintf(stderr, "ERROR: MY_STRUCT(...) declares two types (%s and %.*s): one per struct\n", params->declared_name,
+				report_error(tokenizer_place(_tokenizer), (char*)"MY_STRUCT(...) declares two types (%s and %.*s): one per struct", params->declared_name,
 				        name_token.text_len, name_token.text);
-				g_reflection_error_count++;
 				continue;
 			}
 			params->declared_kind = kind;
@@ -469,8 +548,9 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 		}
 		else
 		{
-			fprintf(stderr, "ERROR: unknown MY_STRUCT parameter \"%.*s\"\n", this_token.text_len, this_token.text);
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_STRUCT parameter \"%.*s\" (Component=, DataAsset=, GameMode=, GameState, Callbacks=(), Import=(), CustomPrinter)",
+			             this_token.text_len, this_token.text);
+			skip_unknown_value(_tokenizer);
 		}
 	}
 }
@@ -492,8 +572,7 @@ tokenizer_move_to(tokenizer *_tokenizer, enum_token_type target_token)
 	
 	if(moving)
 	{
-		fprintf(stderr, "ERROR: tried to go to %d token type but failed\n", target_token);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"tried to go to %d token type but failed", target_token);
 	}	
 }
 
@@ -536,8 +615,8 @@ parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags,
 		}
 		else
 		{
-			fprintf(stderr, "ERROR: %s: unknown MY_PROPERTY parameter \"%.*s\"\n", struct_name, this_token.text_len, this_token.text);
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"%s: unknown MY_PROPERTY parameter \"%.*s\" (Required, ConfigSize, enum)", struct_name, this_token.text_len, this_token.text);
+			skip_unknown_value(_tokenizer);
 		}
 	}
 }
@@ -632,15 +711,13 @@ parse_member_array_size(tokenizer *_tokenizer, char *struct_name, char *member_n
 	}
 	if(*at != ']')
 	{
-		fprintf(stderr, "ERROR: %s::%s: its '[' has no ']'\n", struct_name, member_name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s::%s: its '[' has no ']'", struct_name, member_name);
 		return 0;
 	}
 	_tokenizer->at = at + 1;
 	if(begin == end)
 	{
-		fprintf(stderr, "ERROR: %s::%s[]: an array needs its size between the brackets\n", struct_name, member_name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s::%s[]: an array needs its size between the brackets", struct_name, member_name);
 		return 0;
 	}
 
@@ -648,9 +725,8 @@ parse_member_array_size(tokenizer *_tokenizer, char *struct_name, char *member_n
 	tokenizer after = *_tokenizer;
 	if(get_token(&after).type == Token_OpenBracket)
 	{
-		fprintf(stderr, "ERROR: %s::%s: an array of arrays cannot be reflected (an array of a struct with an array inside can)\n",
+		report_error(tokenizer_place(_tokenizer), (char*)"%s::%s: an array of arrays cannot be reflected (an array of a struct with an array inside can)",
 		        struct_name, member_name);
-		g_reflection_error_count++;
 	}
 
 	u32 length = (u32)(end - begin);
@@ -665,8 +741,7 @@ check_member_array(char *struct_name, member_node *member)
 {
 	if(member->b_config_size && !member->array_size)
 	{
-		fprintf(stderr, "ERROR: %s::%s: ConfigSize is for an array\n", struct_name, member->name);
-		g_reflection_error_count++;
+		report_error(member->place, (char*)"%s::%s: ConfigSize is for an array", struct_name, member->name);
 	}
 	if(!member->array_size)
 	{
@@ -674,16 +749,14 @@ check_member_array(char *struct_name, member_node *member)
 	}
 	if(member->flags & MemberFlag_IsPointer)
 	{
-		fprintf(stderr, "ERROR: %s::%s: an array of pointers cannot be reflected (a pointer is not saved)\n", struct_name, member->name);
-		g_reflection_error_count++;
+		report_error(member->place, (char*)"%s::%s: an array of pointers cannot be reflected (a pointer is not saved)", struct_name, member->name);
 	}
 	char first = member->array_size[0];
 	bool b_name = ((first >= 'a') && (first <= 'z')) || ((first >= 'A') && (first <= 'Z')) || (first == '_');
 	if(member->b_config_size && !b_name)
 	{
-		fprintf(stderr, "ERROR: %s::%s[%s]: ConfigSize needs the name of a size, not a number\n", struct_name, member->name,
+		report_error(member->place, (char*)"%s::%s[%s]: ConfigSize needs the name of a size, not a number", struct_name, member->name,
 		        member->array_size);
-		g_reflection_error_count++;
 	}
 }
 
@@ -740,6 +813,8 @@ generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta
 														
 							// name cpy
 							member_node *this_member = (member_node*)malloc(sizeof(member_node));
+							*this_member = {};
+							this_member->place = tokenizer_place(_tokenizer);
 							this_member->next = 0;
 							this_member->name = (char*)malloc(this_token.text_len + 1);
 							snprintf(this_member->name, this_token.text_len + 1, "%s", this_token.text);
@@ -802,9 +877,8 @@ generate_enum_type_definition(tokenizer *_tokenizer, token enum_type_token, meta
 	if(!require_token(_tokenizer, Token_Colon))
 	{
 		// Its first value would be lost, and its size is not ours to guess.
-		fprintf(stderr, "ERROR: the enum %.*s needs its type: enum %.*s : u32\n", enum_type_token.text_len, enum_type_token.text,
+		report_error(tokenizer_place(_tokenizer), (char*)"the enum %.*s needs its type: enum %.*s : u32", enum_type_token.text_len, enum_type_token.text,
 		        enum_type_token.text_len, enum_type_token.text);
-		g_reflection_error_count++;
 		b_default_enum_size = true;
 		
 		
@@ -859,6 +933,8 @@ generate_enum_type_definition(tokenizer *_tokenizer, token enum_type_token, meta
 					member_flags |= MemberFlag_IsEnumField;
 					// name cpy
 					member_node *this_member = (member_node*)malloc(sizeof(member_node));
+							*this_member = {};
+							this_member->place = tokenizer_place(_tokenizer);
 					this_member->next = 0;
 					this_member->array_size = 0;
 					this_member->b_config_size = false;
@@ -909,6 +985,7 @@ parse_enum(tokenizer *this_tokenizer)
 	token enum_type_token = get_token(this_tokenizer);
 	
 	meta_node* new_meta_node = new meta_node();
+	new_meta_node->place = tokenizer_place(this_tokenizer);
 	new_meta_node->flags = 0;
 	new_meta_node->size_string = 0;
 	new_meta_node->next = 0;
@@ -942,6 +1019,7 @@ add_callbacks_node(char *struct_name, reflection_params *params)
 {
 	callbacks_node *node = (callbacks_node*)malloc(sizeof(callbacks_node));
 	*node = {};
+	node->place = params->place;
 	node->struct_name = struct_name;
 	node->declared_kind = params->declared_kind;
 	node->declared_name = params->declared_name;
@@ -959,8 +1037,7 @@ add_callbacks_node(char *struct_name, reflection_params *params)
 		if((node->declared_kind == DeclaredKind_GameMode) && (other->declared_kind == DeclaredKind_GameMode) &&
 		   (strcmp(other->declared_name, node->declared_name) == 0))
 		{
-			fprintf(stderr, "ERROR: %s and %s both declare the game mode %s\n", other->struct_name, struct_name, node->declared_name);
-			g_reflection_error_count++;
+			report_error(params->place, (char*)"%s and %s both declare the game mode %s", other->struct_name, struct_name, node->declared_name);
 		}
 	}
 	if(last_callbacks_node)
@@ -985,9 +1062,8 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	// Only what has a file of its own is made from a text.
 	if((params->import_word_count > 0) && (declared_kind != DeclaredKind_DataAsset))
 	{
-		fprintf(stderr, "ERROR: %.*s has Import=, and it is not a Data Asset: only MY_STRUCT(DataAsset=...) is made from a text\n",
+		report_error(tokenizer_place(_tokenizer), (char*)"%.*s has Import=, and it is not a Data Asset: only MY_STRUCT(DataAsset=...) is made from a text",
 		        struct_type_token.text_len, struct_type_token.text);
-		g_reflection_error_count++;
 	}
 
 	// The state of the game: only its name is used, by the functions that ask for it.
@@ -995,16 +1071,15 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	{
 		if(params->callback_count > 0)
 		{
-			fprintf(stderr, "ERROR: MY_STRUCT(GameState) has no callbacks: the game's are its exports\n");
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"MY_STRUCT(GameState) has no callbacks: the game's are its exports");
 		}
 		char *struct_name = copy_token_text(struct_type_token);
 		if(g_game_state_struct)
 		{
-			fprintf(stderr, "ERROR: %s and %s are both MY_STRUCT(GameState): there is only one\n", g_game_state_struct, struct_name);
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"%s and %s are both MY_STRUCT(GameState): there is only one", g_game_state_struct, struct_name);
 		}
 		g_game_state_struct = struct_name;
+		g_game_state_place = params->place;
 		return;
 	}
 
@@ -1021,6 +1096,7 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	
 	// Meta type enum generation
 	meta_node* new_meta_node = new meta_node();
+	new_meta_node->place = tokenizer_place(_tokenizer);
 	new_meta_node->flags = params->flags;
 	new_meta_node->size_string = 0;
 	new_meta_node->next = 0;
@@ -1043,8 +1119,7 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	{
 		if(other->declared_name && (strcmp(other->declared_name, declared_name) == 0))
 		{
-			fprintf(stderr, "ERROR: %s and %s both declare the type %s\n", other->name, new_meta_node->name, declared_name);
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"%s and %s both declare the type %s", other->name, new_meta_node->name, declared_name);
 		}
 	}
 	
@@ -1092,8 +1167,7 @@ parse_reflected(tokenizer *_tokenizer)
 		{
 			if(params.b_subsystems || params.given)
 			{
-				fprintf(stderr, "ERROR: Subsystems and Given= are an enum's: MY_ENUM(Subsystems)\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"Subsystems and Given= are an enum's: MY_ENUM(Subsystems)");
 			}
 			parse_struct(_tokenizer, &params);
 			
@@ -1102,13 +1176,11 @@ parse_reflected(tokenizer *_tokenizer)
 		{
 			if(params.declared_kind != DeclaredKind_None)
 			{
-				fprintf(stderr, "ERROR: an enum cannot declare a type (%s): only a struct\n", params.declared_name);
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"an enum cannot declare a type (%s): only a struct", params.declared_name);
 			}
 			if(params.callback_count > 0)
 			{
-				fprintf(stderr, "ERROR: an enum has no callbacks: only a struct\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"an enum has no callbacks: only a struct");
 			}
 			parse_enum(_tokenizer);
 			if(params.b_subsystems)
@@ -1119,8 +1191,7 @@ parse_reflected(tokenizer *_tokenizer)
 		}
 		else
 		{			
-			fprintf(stderr, "ERROR: Reflection is only supported for struct and enum.\n");
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"Reflection is only supported for struct and enum.");
 		}
 		
 	}
@@ -1713,8 +1784,7 @@ parse_function_parameters(tokenizer *_tokenizer, function_node *function)
 		bool b_last = (after_token.type == Token_CloseParen);
 		if((type_token.type != Token_Identifier) || (name_token.type != Token_Identifier) || (!b_last && (after_token.type != Token_Coma)))
 		{
-			fprintf(stderr, "ERROR: %s: its parameter %u is not a type and a name (no arrays, no const, no defaults)\n", function->name, idx + 1);
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"%s: its parameter %u is not a type and a name (no arrays, no const, no defaults)", function->name, idx + 1);
 			return false;
 		}
 
@@ -1722,9 +1792,8 @@ parse_function_parameters(tokenizer *_tokenizer, function_node *function)
 		{
 			if(function->parameters)
 			{
-				fprintf(stderr, "ERROR: %s: %.*s is a pointer after a value: the pointers go first\n", function->name, name_token.text_len,
+				report_error(tokenizer_place(_tokenizer), (char*)"%s: %.*s is a pointer after a value: the pointers go first", function->name, name_token.text_len,
 				        name_token.text);
-				g_reflection_error_count++;
 			}
 			given_node *given = (given_node*)malloc(sizeof(given_node));
 			*given = {};
@@ -1834,9 +1903,10 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 {
 	function_node *function = (function_node*)malloc(sizeof(function_node));
 	*function = {};
+	function->place = tokenizer_place(_tokenizer);
 	function->help = copy_comment_above(file_begin, macro_at);
 
-	// MY_FUNCTION(), MY_FUNCTION(Wait, Assets=(dialog=Dialog)) or MY_FUNCTION(Event, Class=Unit, Implementation); a parameter the tool does not
+	// MY_FUNCTION(), MY_FUNCTION(Latent, Assets=(dialog=Dialog)) or MY_FUNCTION(Event, Component=Unit, Implementation); a parameter the tool does not
 	// know is an error.
 	require_token(_tokenizer, Token_OpenParen);
 	for(;;)
@@ -1846,9 +1916,9 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		{
 			break;
 		}
-		if(token_equals(this_token, "Wait"))
+		if(token_equals(this_token, "Latent"))
 		{
-			function->b_wait = true;
+			function->b_latent = true;
 		}
 		else if(token_equals(this_token, "Event"))
 		{
@@ -1862,8 +1932,7 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		{
 			if(!parse_function_assets(_tokenizer, function))
 			{
-				fprintf(stderr, "ERROR: Assets= is a list of parameters and their Data Asset: Assets=(dialog=Dialog)\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"Assets= is a list of parameters and their Data Asset: Assets=(dialog=Dialog)");
 				return;
 			}
 		}
@@ -1871,8 +1940,7 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		{
 			if(!parse_function_required(_tokenizer, function))
 			{
-				fprintf(stderr, "ERROR: Required= is a list of parameters: Required=(amount)\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"Required= is a list of parameters: Required=(amount)");
 				return;
 			}
 		}
@@ -1884,32 +1952,41 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 			token title_token = get_token(&peek);
 			if((equals_token.type != Token_Equals) || (title_token.type != Token_String) || (title_token.text_len == 0))
 			{
-				fprintf(stderr, "ERROR: MY_FUNCTION(Title=...) needs a text after the '=': Title=\"Say a dialog\"\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"MY_FUNCTION(Title=...) needs a text after the '=': Title=\"Say a dialog\"");
 				continue;
 			}
 			*_tokenizer = peek;
 			function->title = copy_token_text(title_token);
 		}
-		else if(token_equals(this_token, "Class"))
+		else if(declared_kind_of_word(this_token) != DeclaredKind_None)
 		{
-			// Only looked at until it is right: a missing name does not eat the ')'.
-			tokenizer peek = *_tokenizer;
-			token equals_token = get_token(&peek);
-			token class_token = get_token(&peek);
-			if((equals_token.type != Token_Equals) || (class_token.type != Token_Identifier))
+			// Whose event it is, with the word its struct says it is one. GameMode alone: of any of them.
+			u32 kind = declared_kind_of_word(this_token);
+			tokenizer peek = *_tokenizer; // only looked at until it is right: a missing name does not eat the ')'
+			bool b_named = (get_token(&peek).type == Token_Equals);
+			token name_token = b_named ? get_token(&peek) : token{};
+			if((b_named && (name_token.type != Token_Identifier)) || (!b_named && (kind != DeclaredKind_GameMode)))
 			{
-				fprintf(stderr, "ERROR: MY_FUNCTION(Class=...) needs the name of a component or a Data Asset after the '='\n");
-				g_reflection_error_count++;
+				report_error(tokenizer_place(_tokenizer), (char*)"MY_FUNCTION(%.*s=...) needs a name after the '='", this_token.text_len, this_token.text);
 				continue;
 			}
-			*_tokenizer = peek;
-			function->class_name = copy_token_text(class_token);
+			if(function->of_kind != DeclaredKind_None)
+			{
+				report_error(tokenizer_place(_tokenizer), (char*)"an event is of one component, one Data Asset or one game mode, not of two");
+			}
+			function->of_kind = kind;
+			if(b_named)
+			{
+				function->of_name = copy_token_text(name_token);
+				*_tokenizer = peek;
+			}
 		}
 		else if(this_token.type != Token_Coma)
 		{
-			fprintf(stderr, "ERROR: unknown MY_FUNCTION parameter \"%.*s\"\n", this_token.text_len, this_token.text);
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_FUNCTION parameter \"%.*s\" (Title=, Required=(), Assets=(), Latent, Event, "
+			             "and of an event Component=, DataAsset=, GameMode=, Implementation)",
+			             this_token.text_len, this_token.text);
+			skip_unknown_value(_tokenizer);
 		}
 	}
 
@@ -1925,33 +2002,29 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	}
 	if((this_token.type != Token_OpenParen) || (name_token.type != Token_Identifier) || !return_token.text)
 	{
-		fprintf(stderr, "ERROR: MY_FUNCTION() is not before a function\n");
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"MY_FUNCTION() is not before a function");
 		return;
 	}
 	function->name = copy_token_text(name_token);
 
-	// void: it does something. b32: it is a question or, with Wait, whether it is over. An event: u32, how many blueprints heard it. Any other
+	// void: it does something. b32: it is a question or, with Latent, whether it is over. An event: u32, how many blueprints heard it. Any other
 	// type: a value, for the parameters of the others (that it is reflected, when everything is parsed).
 	function->b_question = token_equals(return_token, "b32");
 	if(function->b_event && !token_equals(return_token, "u32"))
 	{
-		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) returns u32, how many blueprints heard it\n", function->name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION(Event) returns u32, how many blueprints heard it", function->name);
 	}
 	else if(return_token.type == Token_Asterisk)
 	{
-		fprintf(stderr, "ERROR: %s: a MY_FUNCTION returns void, b32 or a reflected type by value, not a pointer\n", function->name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION returns void, b32 or a reflected type by value, not a pointer", function->name);
 	}
 	else if(!function->b_event && !function->b_question && !token_equals(return_token, "void"))
 	{
 		function->result_type = copy_token_text(return_token);
 	}
-	if(function->b_wait && !function->b_question)
+	if(function->b_latent && !function->b_question)
 	{
-		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Wait) returns b32, whether it is over\n", function->name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION(Latent) returns b32, whether it is over", function->name);
 	}
 	if(!parse_function_parameters(_tokenizer, function))
 	{
@@ -1959,20 +2032,18 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	}
 
 	// An event is said by the code and heard by the blueprints: its body only passes it on, and is written here (generate_function_events).
-	if(function->b_event && function->b_wait)
+	if(function->b_event && function->b_latent)
 	{
-		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) does not wait\n", function->name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION(Event) does not wait", function->name);
 	}
-	if(!function->b_event && (function->class_name || function->b_implementation))
+	if(!function->b_event && ((function->of_kind != DeclaredKind_None) || function->b_implementation))
 	{
-		fprintf(stderr, "ERROR: %s: Class= and Implementation are only for a MY_FUNCTION(Event)\n", function->name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: Component=, DataAsset=, GameMode= and Implementation are only for a MY_FUNCTION(Event); the rest ask for the pointer they use",
+		        function->name);
 	}
 	if(function->b_event && (get_token(_tokenizer).type != Token_Semicolon))
 	{
-		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) has no body, the reflection tool writes it\n", function->name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION(Event) has no body, the reflection tool writes it", function->name);
 	}
 
 	// In the order they are written; a name is its word in the files, so there is only one.
@@ -1982,8 +2053,7 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	{
 		if(strcmp(other->name, function->name) == 0)
 		{
-			fprintf(stderr, "ERROR: there are two MY_FUNCTION called %s\n", function->name);
-			g_reflection_error_count++;
+			report_error(tokenizer_place(_tokenizer), (char*)"there are two MY_FUNCTION called %s", function->name);
 		}
 	}
 	if(last_function_node)
@@ -2026,8 +2096,7 @@ parse_api_function(tokenizer *_tokenizer)
 	}
 	if((this_token.type != Token_OpenParen) || (name_token.type != Token_Identifier) || (return_length == 0))
 	{
-		fprintf(stderr, "ERROR: MY_GAME_API() is not before a function\n");
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"MY_GAME_API() is not before a function");
 		return;
 	}
 
@@ -2072,8 +2141,7 @@ parse_api_function(tokenizer *_tokenizer)
 	}
 	if(*link && (strcmp((*link)->name, node->name) == 0))
 	{
-		fprintf(stderr, "ERROR: there are two MY_GAME_API called %s\n", node->name);
-		g_reflection_error_count++;
+		report_error(tokenizer_place(_tokenizer), (char*)"there are two MY_GAME_API called %s", node->name);
 	}
 	node->next = *link;
 	*link = node;
@@ -2089,6 +2157,8 @@ gather_metadata_for_reflected(char *file)
 	buffer_t file_buffer = read_file_and_add_null_at_end(temp_arena, file);
 	tokenizer this_tokenizer = {};
 	this_tokenizer.at = (char*)file_buffer.data;
+	this_tokenizer.begin = this_tokenizer.at;
+	this_tokenizer.file = file;
 	
 	if(file_buffer.size == 0)
 	{
@@ -2157,11 +2227,10 @@ first_parsed_meta_node()
 	return first;
 }
 
-/** What the side allows: no -t declares nothing, an engine declares only components. Errors to stderr; the count of them. */
-internal_f u32
+/** What the side allows: no -t declares nothing, an engine declares only components. */
+internal_f void
 check_declared_types(u32 side)
 {
-	u32 error_count = 0;
 	for(meta_node *node = first_parsed_meta_node();
 		node;
 		node = node->next)
@@ -2172,17 +2241,14 @@ check_declared_types(u32 side)
 		}
 		if(side == DeclaredSide_None)
 		{
-			fprintf(stderr, "ERROR: %s declares the type %s, but the tool was not asked for a header of types (-t)\n", node->name,
+			report_error(node->place, (char*)"%s declares the type %s, but the tool was not asked for a header of types (-t)", node->name,
 			        node->declared_name);
-			++error_count;
 		}
 		else if((side == DeclaredSide_Engine) && (node->declared_kind != DeclaredKind_Component))
 		{
-			fprintf(stderr, "ERROR: %s declares the Data Asset %s: only a game declares Data Assets\n", node->name, node->declared_name);
-			++error_count;
+			report_error(node->place, (char*)"%s declares the Data Asset %s: only a game declares Data Assets", node->name, node->declared_name);
 		}
 	}
-	return error_count;
 }
 
 /** A type that has its own row in the reflection: a basic one, or a struct or an enum that was parsed. */
@@ -2315,11 +2381,10 @@ add_loaded_parameter(function_node *function, given_node *given, meta_node *asse
 	++function->loaded_count;
 }
 
-/** What Assets= says, put in its parameters. Errors to stderr; the count of them. */
-internal_f u32
+/** What Assets= says, put in its parameters. */
+internal_f void
 check_function_assets(function_node *function)
 {
-	u32 error_count = 0;
 	for(function_asset_node *asset = function->assets;
 		asset;
 		asset = asset->next)
@@ -2332,27 +2397,23 @@ check_function_assets(function_node *function)
 		meta_node *asset_class = find_declared_struct(asset->class_name, true);
 		if(!member || (strcmp(member->type, "soft_asset_t") != 0) || member->asset_class)
 		{
-			fprintf(stderr, "ERROR: %s: Assets= says %s, and it has no soft_asset_t called that\n", function->name, asset->parameter);
-			++error_count;
+			report_error(function->place, (char*)"%s: Assets= says %s, and it has no soft_asset_t called that", function->name, asset->parameter);
 		}
 		else if(!asset_class || (asset_class->declared_kind != DeclaredKind_DataAsset))
 		{
-			fprintf(stderr, "ERROR: %s: there is no Data Asset called %s\n", function->name, asset->class_name);
-			++error_count;
+			report_error(function->place, (char*)"%s: there is no Data Asset called %s", function->name, asset->class_name);
 		}
 		else
 		{
 			member->asset_class = asset_class;
 		}
 	}
-	return error_count;
 }
 
-/** What Required= says, put in its parameters. Errors to stderr; the count of them. */
-internal_f u32
+/** What Required= says, put in its parameters. */
+internal_f void
 check_function_required(function_node *function)
 {
-	u32 error_count = 0;
 	for(function_required_node *required = function->required;
 		required;
 		required = required->next)
@@ -2364,21 +2425,18 @@ check_function_required(function_node *function)
 		}
 		if(!member || function->b_event)
 		{
-			fprintf(stderr, function->b_event ? "ERROR: %s: Required= says %s, and an event asks for nothing\n" :
-			        "ERROR: %s: Required= says %s, and it has no parameter by value called that\n", function->name, required->parameter);
-			++error_count;
+			report_error(function->place, (char*)"%s: Required= says %s, and %s", function->name, required->parameter,
+			        function->b_event ? "an event asks for nothing" : "it has no parameter by value called that");
 			continue;
 		}
 		member->flags |= MemberFlag_IsRequired;
 	}
-	return error_count;
 }
 
-/** The pointers of a function that is called by a blueprint. Errors to stderr; the count of them. */
-internal_f u32
+/** The pointers of a function that is called by a blueprint. */
+internal_f void
 check_function_given(function_node *function)
 {
-	u32 error_count = 0;
 	for(given_node *given = function->given;
 		given;
 		given = given->next)
@@ -2398,47 +2456,90 @@ check_function_given(function_node *function)
 		{
 			if(other->kind == given->kind)
 			{
-				fprintf(stderr, "ERROR: %s: %s and %s are the same kind of pointer: only one\n", function->name, other->name, given->name);
-				++error_count;
+				report_error(function->place, (char*)"%s: %s and %s are the same kind of pointer: only one", function->name, other->name, given->name);
 			}
 		}
 		if(given->kind == GivenKind_Unknown)
 		{
-			fprintf(stderr, "ERROR: %s: nobody can give it %s, a %s: only engine_shared_data_t, actor_t, a component, a Data Asset, the "
-			        "state of a game mode or the one marked MY_STRUCT(GameState)\n", function->name, given->name, given->type);
-			++error_count;
+			report_error(function->place, (char*)"%s: nobody can give it %s, a %s: only engine_shared_data_t, actor_t, a component, a Data Asset, the "
+			        "state of a game mode or the one marked MY_STRUCT(GameState)", function->name, given->name, given->type);
 		}
-		if((given->kind == GivenKind_Call) && !function->b_wait)
+		if((given->kind == GivenKind_Call) && !function->b_latent)
 		{
-			fprintf(stderr, "ERROR: %s: blueprint_call_t is only for a MY_FUNCTION(Wait): ask for what it uses (engine_shared_data_t, actor_t...)\n",
+			report_error(function->place, (char*)"%s: blueprint_call_t is only for a MY_FUNCTION(Latent): ask for what it uses (engine_shared_data_t, actor_t...)",
 			        function->name);
-			++error_count;
 		}
 		if(given->kind == GivenKind_Component)
 		{
 			function->of_class = find_declared_struct(given->type, false);
 		}
 	}
-	return error_count;
+}
+
+/** Whose an event is (of_kind, of_name): its struct or its game mode, put in the function. False (said) if nothing of that kind is called so. */
+internal_f bool
+find_event_owner(function_node *function, u32 side)
+{
+	// Any game mode: only the engine says those.
+	if((function->of_kind == DeclaredKind_GameMode) && !function->of_name)
+	{
+		if(side == DeclaredSide_Engine)
+		{
+			return true;
+		}
+		report_error(function->place, (char*)"%s: an event of any game mode is the engine's: say which one, GameMode=Battle", function->name);
+		return false;
+	}
+
+	// By its name, whatever it is; and then, that it is what the event says.
+	u32 found = DeclaredKind_None;
+	meta_node *node = find_declared_struct(function->of_name, true);
+	if(node)
+	{
+		found = node->declared_kind;
+		function->of_class = node;
+	}
+	for(callbacks_node *mode = first_callbacks_node;
+		mode;
+		mode = mode->next)
+	{
+		if((mode->declared_kind == DeclaredKind_GameMode) && (strcmp(mode->declared_name, function->of_name) == 0) && (found != function->of_kind))
+		{
+			found = DeclaredKind_GameMode;
+			function->game_mode = mode;
+		}
+	}
+	if(found == function->of_kind)
+	{
+		return true;
+	}
+	if(found == DeclaredKind_None)
+	{
+		report_error(function->place, (char*)"%s: no struct is MY_STRUCT(%s=%s)", function->name, declared_kind_word(function->of_kind), function->of_name);
+	}
+	else
+	{
+		report_error(function->place, (char*)"%s: %s is not a %s: %s=%s", function->name, function->of_name, declared_kind_word(function->of_kind),
+		        declared_kind_word(found), function->of_name);
+	}
+	return false;
 }
 
 /** The pointers of an event, that whoever says it puts: the shared data, the actor and, if it is of a Data Asset, that one (its member
- * blueprint is who hears it). Errors to stderr; the count of them. */
-internal_f u32
-check_event_given(function_node *function)
+ * blueprint is who hears it). One of a game mode has no actor: the shared data and the state of that mode. */
+internal_f void
+check_event_given(function_node *function, u32 side)
 {
-	u32 error_count = 0;
-	if(function->class_name)
+	if((function->of_kind != DeclaredKind_None) && !find_event_owner(function, side))
 	{
-		function->of_class = find_declared_struct(function->class_name, true);
-		if(!function->of_class)
-		{
-			fprintf(stderr, "ERROR: %s: there is no component or Data Asset called %s\n", function->name, function->class_name);
-			return 1;
-		}
+		return;
 	}
 	bool b_data_asset = function->of_class && (function->of_class->declared_kind == DeclaredKind_DataAsset);
 	char *wanted[3] = { (char*)"engine_shared_data_t", (char*)"actor_t", b_data_asset ? function->of_class->name : 0 };
+	if(function->of_kind == DeclaredKind_GameMode)
+	{
+		wanted[1] = function->game_mode ? function->game_mode->struct_name : 0;
+	}
 	given_node *given = function->given;
 	for(u32 idx = 0;
 		(idx < ArrayCount(wanted)) && wanted[idx];
@@ -2446,17 +2547,17 @@ check_event_given(function_node *function)
 	{
 		if(!given || (strcmp(given->type, wanted[idx]) != 0))
 		{
-			fprintf(stderr, "ERROR: %s: the first parameters of this MY_FUNCTION(Event) are engine_shared_data_t *, actor_t *%s%s%s\n", function->name,
-			        b_data_asset ? ", " : "", b_data_asset ? function->of_class->name : "", b_data_asset ? " *" : "");
-			return error_count + 1;
+			report_error(function->place, (char*)"%s: the first parameters of this MY_FUNCTION(Event) are engine_shared_data_t *%s%s%s%s%s%s", function->name,
+			        wanted[1] ? ", " : "", wanted[1] ? wanted[1] : "", wanted[1] ? " *" : "",
+			        wanted[2] ? ", " : "", wanted[2] ? wanted[2] : "", wanted[2] ? " *" : "");
+			return;
 		}
 		given->kind = find_given_kind(function, given->type);
 		given = given->next;
 	}
 	if(given)
 	{
-		fprintf(stderr, "ERROR: %s: %s cannot be a pointer: what an event says goes by value\n", function->name, given->name);
-		++error_count;
+		report_error(function->place, (char*)"%s: %s cannot be a pointer: what an event says goes by value", function->name, given->name);
 	}
 
 	// Who hears it.
@@ -2469,49 +2570,70 @@ check_event_given(function_node *function)
 	}
 	if(!b_blueprint)
 	{
-		fprintf(stderr, "ERROR: %s: %s has no member \"soft_asset_t blueprint\", who would hear it\n", function->name, function->of_class->name);
-		++error_count;
+		report_error(function->place, (char*)"%s: %s has no member \"soft_asset_t blueprint\", who would hear it", function->name, function->of_class->name);
 	}
-	return error_count;
+}
+
+/** With everything parsed: the type of every MY_PROPERTY is reflected. Without this, what does not compile is the generated file. */
+internal_f void
+check_member_types()
+{
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		for(member_node *member = node->member;
+			member && (node->flags & TypeFlag_IsStruct);
+			member = member->next)
+		{
+			if(member->place.file && !is_reflected_type(member->type))
+			{
+				report_error(member->place, (char*)"%s::%s: its type, %s, is not reflected%s", node->name, member->name, member->type,
+				             (strcmp(member->type, "b32") == 0) ? " (a bool is)" : ": its struct or enum needs a MY_STRUCT() or a MY_ENUM()");
+			}
+		}
+	}
 }
 
 /** The marked functions, with everything parsed: who gives each of their pointers, and that their parameters and what they return are
- * reflected types. Errors to stderr; the count of them. */
-internal_f u32
+ * reflected types. */
+internal_f void
 check_functions(u32 side)
 {
-	u32 error_count = 0;
 	if(g_game_state_struct && (side != DeclaredSide_Game))
 	{
-		fprintf(stderr, "ERROR: %s: only a game has a MY_STRUCT(GameState)\n", g_game_state_struct);
-		++error_count;
+		report_error(g_game_state_place, (char*)"%s: only a game has a MY_STRUCT(GameState)", g_game_state_struct);
 	}
 	for(function_node *function = first_function_node;
 		function;
 		function = function->next)
 	{
-		error_count += function->b_event ? check_event_given(function) : check_function_given(function);
-		error_count += check_function_assets(function);
-		error_count += check_function_required(function);
+		if(function->b_event)
+		{
+			check_event_given(function, side);
+		}
+		else
+		{
+			check_function_given(function);
+		}
+		check_function_assets(function);
+		check_function_required(function);
 		for(member_node *member = function->parameters ? function->parameters->member : 0;
 			member;
 			member = member->next)
 		{
 			if(!is_reflected_type(member->type))
 			{
-				fprintf(stderr, "ERROR: %s: the type of %s, %s, is not reflected%s\n", function->name, member->name, member->type,
+				report_error(function->place, (char*)"%s: the type of %s, %s, is not reflected%s", function->name, member->name, member->type,
 				        (strcmp(member->type, "b32") == 0) ? " (a bool is)" : "");
-				++error_count;
 			}
 		}
 		if(function->result_type && !is_reflected_type(function->result_type))
 		{
-			fprintf(stderr, "ERROR: %s: it returns %s, that is not reflected (void: it does something; b32: a question; a reflected type: a value)\n",
+			report_error(function->place, (char*)"%s: it returns %s, that is not reflected (void: it does something; b32: a question; a reflected type: a value)",
 			        function->name, function->result_type);
-			++error_count;
 		}
 	}
-	return error_count;
 }
 
 /** The structs of the functions' parameters, to stdout: after the types they use, before the reflection that describes them. */
@@ -2599,7 +2721,7 @@ generate_function_events(u32 side)
 		}
 		meta_node *component = (function->of_class && (function->of_class->declared_kind == DeclaredKind_Component)) ? function->of_class : 0;
 		char *shared_data = function->given->name;
-		char *actor = function->given->next->name;
+		char *actor = (function->of_kind == DeclaredKind_GameMode) ? 0 : function->given->next->name;
 		char *asset = (function->of_class && !component) ? function->given->next->next->name : 0;
 
 		// What somebody writes.
@@ -2610,12 +2732,23 @@ generate_function_events(u32 side)
 			printf(");\n\n");
 		}
 
-		printf("static u32\n%s(", function->name);
+		// The header it is declared in, without its folders: this file is the same in every computer.
+		char *header = function->place.file;
+		for(char *at = header;
+			*at;
+			++at)
+		{
+			header = ((*at == '/') || (*at == '\\')) ? at + 1 : header;
+		}
+		printf("// MY_FUNCTION(Event) of %s\nstatic u32\n%s(", header, function->name);
 		generate_event_signature(function, 0);
 		printf(")\n{\n");
 
 		// Its handle first: the implementation may destroy it.
-		printf("\tactor_handle_t blueprint_actor = %s ? %s->handle : ACTOR_HANDLE_NONE;\n", actor, actor);
+		if(actor)
+		{
+			printf("\tactor_handle_t blueprint_actor = %s ? %s->handle : ACTOR_HANDLE_NONE;\n", actor, actor);
+		}
 		if(component)
 		{
 			printf("\t%s *component = %s ? (%s*)ActorFindComponent(%s, (u8)%s%s) : 0;\n\tif(!component)\n\t{\n\t\treturn 0;\n\t}\n", component->name, actor,
@@ -2645,6 +2778,14 @@ generate_function_events(u32 side)
 		{
 			printf("\tif(!%s || NameIsNone(%s->blueprint.path))\n\t{\n\t\treturn 0;\n\t}\n", asset, asset);
 		}
+
+		// Of a game mode: the one of the GameMode asset in use, if it has those rules.
+		if(function->of_kind == DeclaredKind_GameMode)
+		{
+			printf("\tsoft_asset_t mode_blueprint = GameModeManagerActiveBlueprint(SUBSYSTEM(%s, GameModeManager), %s%s);\n", shared_data,
+			       function->game_mode ? "GameModeType_" : "0", function->game_mode ? function->game_mode->declared_name : "");
+			printf("\tif(NameIsNone(mode_blueprint.path))\n\t{\n\t\treturn 0;\n\t}\n");
+		}
 		if(function->parameters)
 		{
 			printf("\t%s parameters = {};\n", function->parameters->name);
@@ -2655,8 +2796,8 @@ generate_function_events(u32 side)
 				printf("\tparameters.%s = %s;\n", member->name, member->name);
 			}
 		}
-		printf("\treturn BlueprintManagerSendEvent(SUBSYSTEM(%s, BlueprintManager), blueprint_actor, %s%s, (char*)\"%s\", %s);\n}\n", shared_data,
-		       asset ? asset : "SOFT_ASSET_NONE", asset ? "->blueprint" : "", function->name, function->parameters ? "&parameters" : "0");
+		printf("\treturn BlueprintManagerSendEvent(SUBSYSTEM(%s, BlueprintManager), %s, %s%s, (char*)\"%s\", %s);\n}\n", shared_data,
+		       actor ? "blueprint_actor" : "ACTOR_HANDLE_NONE", (function->of_kind == DeclaredKind_GameMode) ? "mode_blueprint" : asset ? asset : "SOFT_ASSET_NONE", asset ? "->blueprint" : "", function->name, function->parameters ? "&parameters" : "0");
 	}
 }
 
@@ -2789,7 +2930,7 @@ generate_functions_table(u32 side)
 		function = function->next)
 	{
 		char *kind = function->b_event ? (char*)"BlueprintFunction_Event" :
-		             function->b_wait ? (char*)"BlueprintFunction_Wait" :
+		             function->b_latent ? (char*)"BlueprintFunction_Latent" :
 		             function->b_question ? (char*)"BlueprintFunction_Question" :
 		             function->result_type ? (char*)"BlueprintFunction_Value" : (char*)"BlueprintFunction_Action";
 		printf("\t{ %s, \"%s\", \"%s\", ", kind, function->name, function->help);
@@ -2804,6 +2945,10 @@ generate_functions_table(u32 side)
 		if(function->of_class && (function->of_class->declared_kind == DeclaredKind_DataAsset))
 		{
 			printf("%s%s, ", (side == DeclaredSide_Engine) ? "AssetType_" : "GameType_", function->of_class->declared_name);
+		}
+		else if((function->of_kind == DeclaredKind_GameMode) && !function->game_mode)
+		{
+			printf("AssetType_GameMode, "); // of one of the game's, the engine puts it: a game does not know its classes
 		}
 		else
 		{
@@ -3030,19 +3175,17 @@ has_callback(callbacks_node *node, char *word)
 	return false;
 }
 
-/** With everything parsed: each word is one of its kind's, once, and there is a file for them. Errors to stderr; the count of them. */
-internal_f u32
+/** With everything parsed: each word is one of its kind's, once, and there is a file for them. */
+internal_f void
 check_callbacks(u32 side, bool b_has_file)
 {
-	u32 error_count = 0;
 	for(meta_node *node = first_parsed_meta_node();
 		node && !b_has_file;
 		node = node->next)
 	{
 		if(node->import_extension)
 		{
-			fprintf(stderr, "ERROR: %s is made from a text, but the tool was not asked for the file of who reads it (-c)\n", node->name);
-			++error_count;
+			report_error(node->place, (char*)"%s is made from a text, but the tool was not asked for the file of who reads it (-c)", node->name);
 		}
 	}
 	for(callbacks_node *node = first_callbacks_node;
@@ -3051,15 +3194,13 @@ check_callbacks(u32 side, bool b_has_file)
 	{
 		if(!b_has_file)
 		{
-			fprintf(stderr, "ERROR: %s has callbacks, but the tool was not asked for their file (-c)\n", node->struct_name);
-			++error_count;
+			report_error(node->place, (char*)"%s has callbacks, but the tool was not asked for their file (-c)", node->struct_name);
 			continue;
 		}
 		callbacks_kind *kind = find_callbacks_kind(side, node->declared_kind);
 		if(!kind)
 		{
-			fprintf(stderr, "ERROR: %s: only a component, or a game mode of a game, has callbacks\n", node->struct_name);
-			++error_count;
+			report_error(node->place, (char*)"%s: only a component, or a game mode of a game, has callbacks", node->struct_name);
 			continue;
 		}
 		for(u32 idx = 0;
@@ -3079,25 +3220,24 @@ check_callbacks(u32 side, bool b_has_file)
 			{
 				if(strcmp(node->callbacks[other], node->callbacks[idx]) == 0)
 				{
-					fprintf(stderr, "ERROR: %s asks for %s twice\n", node->struct_name, node->callbacks[idx]);
-					++error_count;
+					report_error(node->place, (char*)"%s asks for %s twice", node->struct_name, node->callbacks[idx]);
 				}
 			}
 			if(!b_known)
 			{
-				fprintf(stderr, "ERROR: %s: %s is not a callback of %s:", node->struct_name, node->callbacks[idx], kind->what);
+				// With the ones there are.
+				char words[256] = {};
 				for(u32 word = 0;
 					(word < CALLBACKS_MAX) && kind->words[word];
 					++word)
 				{
-					fprintf(stderr, " %s", kind->words[word]);
+					u32 used = (u32)strlen(words);
+					snprintf(words + used, sizeof(words) - used, " %s", kind->words[word]);
 				}
-				fprintf(stderr, "\n");
-				++error_count;
+				report_error(node->place, (char*)"%s: %s is not a callback of %s:%s", node->struct_name, node->callbacks[idx], kind->what, words);
 			}
 		}
 	}
-	return error_count;
 }
 
 /** The rows of a kind: its number, what `extra` says, and a bridge or 0 per word. */
@@ -3354,26 +3494,28 @@ struct config_size_t
 config_size_t g_config_sizes[CONFIG_SIZES_MAX];
 u32 g_config_size_count = 0;
 
-/** Its "sizes { NAME number ... }" block into g_config_sizes. Errors to stderr (with the file): the count of them. */
-internal_f u32
+/** Its "sizes { NAME number ... }" block into g_config_sizes. */
+internal_f void
 read_config_sizes(char *path)
 {
 	SCRATCH();
 	buffer_t file_buffer = read_file_and_add_null_at_end(temp_arena, path);
 	if(file_buffer.size == 0)
 	{
-		fprintf(stderr, "ERROR: could not read the file of sizes %s\n", path);
-		return 1;
+		report_error(source_place{}, (char*)"could not read the file of sizes %s", path);
+		return;
 	}
 	tokenizer this_tokenizer = {};
 	this_tokenizer.at = (char*)file_buffer.data;
+	this_tokenizer.begin = this_tokenizer.at;
+	this_tokenizer.file = path;
 
 	// "sizes {"
 	token sizes_token = get_token(&this_tokenizer);
 	if(!token_equals(sizes_token, "sizes") || (get_token(&this_tokenizer).type != Token_OpenBraces))
 	{
-		fprintf(stderr, "ERROR: %s: it has to be sizes { NAME number ... }\n", path);
-		return 1;
+		report_error(tokenizer_place(&this_tokenizer), (char*)"it has to be sizes { NAME number ... }");
+		return;
 	}
 
 	// Each name and its number, up to the '}'. The number is read as text: the tokenizer has no numbers.
@@ -3382,12 +3524,12 @@ read_config_sizes(char *path)
 		token name_token = get_token(&this_tokenizer);
 		if(name_token.type == Token_CloseBraces)
 		{
-			return 0;
+			return;
 		}
 		if((name_token.type != Token_Identifier) || (g_config_size_count == CONFIG_SIZES_MAX))
 		{
-			fprintf(stderr, "ERROR: %s: expected a name or '}' (at most %u sizes)\n", path, CONFIG_SIZES_MAX);
-			return 1;
+			report_error(tokenizer_place(&this_tokenizer), (char*)"expected a name or '}' (at most %u sizes)", CONFIG_SIZES_MAX);
+			return;
 		}
 		eat_whitespaces(&this_tokenizer);
 		u32 value = 0;
@@ -3399,8 +3541,8 @@ read_config_sizes(char *path)
 		}
 		if((this_tokenizer.at == digits) || (value == 0))
 		{
-			fprintf(stderr, "ERROR: %s: %.*s needs a number bigger than 0\n", path, name_token.text_len, name_token.text);
-			return 1;
+			report_error(tokenizer_place(&this_tokenizer), (char*)"%.*s needs a number bigger than 0", name_token.text_len, name_token.text);
+			return;
 		}
 		config_size_t *config_size = &g_config_sizes[g_config_size_count++];
 		config_size->name = (char*)malloc(name_token.text_len + 1);
@@ -3409,11 +3551,10 @@ read_config_sizes(char *path)
 	}
 }
 
-/** Every MY_PROPERTY(ConfigSize) array names a size of the file (-s given: b_sizes). Errors to stderr: the count of them. */
-internal_f u32
+/** Every MY_PROPERTY(ConfigSize) array names a size of the file (-s given: b_sizes). */
+internal_f void
 check_config_sizes(bool b_sizes, char *sizes_path)
 {
-	u32 error_count = 0;
 	for(meta_node *node = first_parsed_meta_node();
 		node;
 		node = node->next)
@@ -3431,9 +3572,8 @@ check_config_sizes(bool b_sizes, char *sizes_path)
 			}
 			if(!b_sizes)
 			{
-				fprintf(stderr, "ERROR: %s::%s[%s] is ConfigSize, but the tool was not given a file of sizes (-s)\n", node->name,
+				report_error(member->place, (char*)"%s::%s[%s] is ConfigSize, but the tool was not given a file of sizes (-s)", node->name,
 				        member->name, member->array_size);
-				++error_count;
 				continue;
 			}
 			bool b_found = false;
@@ -3445,12 +3585,10 @@ check_config_sizes(bool b_sizes, char *sizes_path)
 			}
 			if(!b_found)
 			{
-				fprintf(stderr, "ERROR: %s::%s: %s is not in %s\n", node->name, member->name, member->array_size, sizes_path);
-				++error_count;
+				report_error(member->place, (char*)"%s::%s: %s is not in %s", node->name, member->name, member->array_size, sizes_path);
 			}
 		}
 	}
-	return error_count;
 }
 
 /** The header of sizes, to stdout: one #define per size of the file, included before the structs that use them. */
