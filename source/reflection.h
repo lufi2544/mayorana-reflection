@@ -136,6 +136,7 @@ struct function_node
 	bool b_wait;            // MY_FUNCTION(Wait)
 	bool b_event;           // MY_FUNCTION(Event): the tool writes its body
 	function_asset_node *assets; // MY_FUNCTION(Assets=(dialog=Dialog))
+	char *title;            // MY_FUNCTION(Title="Say a dialog"): how people read it; 0 = its name
 	u32 loaded_count;       // its pointers to Data Assets: they are the first members of its struct, a soft_asset_t each
 
 	function_node *next;
@@ -1796,6 +1797,21 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 				return;
 			}
 		}
+		else if(token_equals(this_token, "Title"))
+		{
+			// As it is written: it goes to a string of the generated file, with its escapes.
+			tokenizer peek = *_tokenizer;
+			token equals_token = get_token(&peek);
+			token title_token = get_token(&peek);
+			if((equals_token.type != Token_Equals) || (title_token.type != Token_String) || (title_token.text_len == 0))
+			{
+				fprintf(stderr, "ERROR: MY_FUNCTION(Title=...) needs a text after the '=': Title=\"Say a dialog\"\n");
+				g_reflection_error_count++;
+				continue;
+			}
+			*_tokenizer = peek;
+			function->title = copy_token_text(title_token);
+		}
 		else if(token_equals(this_token, "Class"))
 		{
 			// Only looked at until it is right: a missing name does not eat the ')'.
@@ -2711,12 +2727,17 @@ generate_functions_table(u32 side)
 		printf("}, %u, ", function->loaded_count);
 		if(function->b_event || (side != DeclaredSide_Engine))
 		{
-			printf("0 },\n"); // nobody calls an event from a blueprint; a game's code is apart
+			printf("0"); // nobody calls an event from a blueprint; a game's code is apart
 		}
 		else
 		{
-			printf("blueprint_bridge_%s },\n", function->name);
+			printf("blueprint_bridge_%s", function->name);
 		}
+		if(function->title)
+		{
+			printf(", \"%s\"", function->title);
+		}
+		printf(" },\n");
 	}
 	printf("};\n");
 }
