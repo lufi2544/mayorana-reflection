@@ -71,6 +71,8 @@ struct meta_node
 	member_node *member;
 	u32 declared_kind;   // enum_declared_kind
 	char *declared_name; // its word in the files ("Health"); 0 if it declares nothing
+	char *import_extension; // Import=(txt, dialogs): made from the .txt of data/dialogs/; 0 = from no text
+	char *import_folder;
 	
 	meta_node* next;
 	meta_node* prev;
@@ -156,6 +158,7 @@ function_node *last_function_node = 0;
 
 /* What a MY_STRUCT( ... ) or a MY_ENUM( ... ) says between its parentheses. */
 #define CALLBACKS_MAX 8
+#define IMPORT_WORDS  2
 struct reflection_params
 {
 	u32 flags;           // type_flag
@@ -163,6 +166,8 @@ struct reflection_params
 	char *declared_name; // its word in the files
 	char *callbacks[CALLBACKS_MAX]; // Callbacks=(Begin, Update): the ones it asks for
 	u32 callback_count;
+	char *import_words[IMPORT_WORDS]; // Import=(txt, dialogs): the extension of the texts and their folder
+	u32 import_word_count;            // 0 = it is made from no text
 	bool b_subsystems;   // MY_ENUM(Subsystems): each value is a subsystem of the engine
 	char *given;         // Given=Config: the one the engine starts by itself
 };
@@ -341,9 +346,9 @@ copy_token_text(token _token)
 	return text;
 }
 
-/** "=(Begin, Update)", after the word Callbacks. False if it is not that. */
+/** "=(Begin, Update)", after the word Callbacks or Import: up to max words. False if it is not that. */
 internal_f bool
-parse_callbacks(tokenizer *_tokenizer, reflection_params *params)
+parse_words(tokenizer *_tokenizer, char **words, u32 max, u32 *count)
 {
 	if((get_token(_tokenizer).type != Token_Equals) || (get_token(_tokenizer).type != Token_OpenParen))
 	{
@@ -352,11 +357,11 @@ parse_callbacks(tokenizer *_tokenizer, reflection_params *params)
 	for(;;)
 	{
 		token word_token = get_token(_tokenizer);
-		if((word_token.type != Token_Identifier) || (params->callback_count == CALLBACKS_MAX))
+		if((word_token.type != Token_Identifier) || (*count == max))
 		{
 			return false;
 		}
-		params->callbacks[params->callback_count++] = copy_token_text(word_token);
+		words[(*count)++] = copy_token_text(word_token);
 		token after_token = get_token(_tokenizer);
 		if(after_token.type == Token_CloseParen)
 		{
@@ -370,7 +375,8 @@ parse_callbacks(tokenizer *_tokenizer, reflection_params *params)
 }
 
 /** What MY_STRUCT( ... ) says, up to its ')', separated by commas: "CustomPrinter" (a flag); "Component=<Name>", "DataAsset=<Name>" or
- * "GameMode=<Name>" (the type it declares); "Callbacks=(<Word>, ...)" (its functions that the engine calls). And MY_ENUM( ... ):
+ * "GameMode=<Name>" (the type it declares); "Callbacks=(<Word>, ...)" (its functions that the engine calls);
+ * "Import=(<extension>, <folder>)" (the texts it can be made from). And MY_ENUM( ... ):
  * "Subsystems", "Given=<Name>". The struct's name is not read yet: the errors say the parameter. */
 internal_f void
 parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
@@ -415,9 +421,19 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 		}
 		else if(token_equals(this_token, "Callbacks"))
 		{
-			if(!parse_callbacks(_tokenizer, params))
+			if(!parse_words(_tokenizer, params->callbacks, CALLBACKS_MAX, &params->callback_count))
 			{
 				fprintf(stderr, "ERROR: Callbacks= is a list: Callbacks=(Begin, Update)\n");
+				g_reflection_error_count++;
+				return;
+			}
+		}
+		else if(token_equals(this_token, "Import"))
+		{
+			if(!parse_words(_tokenizer, params->import_words, IMPORT_WORDS, &params->import_word_count) ||
+			   (params->import_word_count != IMPORT_WORDS))
+			{
+				fprintf(stderr, "ERROR: Import= is the extension of the texts and their folder in data/: Import=(txt, dialogs)\n");
 				g_reflection_error_count++;
 				return;
 			}
@@ -966,6 +982,14 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	u32 declared_kind = params->declared_kind;
 	char *declared_name = params->declared_name;
 
+	// Only what has a file of its own is made from a text.
+	if((params->import_word_count > 0) && (declared_kind != DeclaredKind_DataAsset))
+	{
+		fprintf(stderr, "ERROR: %.*s has Import=, and it is not a Data Asset: only MY_STRUCT(DataAsset=...) is made from a text\n",
+		        struct_type_token.text_len, struct_type_token.text);
+		g_reflection_error_count++;
+	}
+
 	// The state of the game: only its name is used, by the functions that ask for it.
 	if(declared_kind == DeclaredKind_GameState)
 	{
@@ -1009,6 +1033,8 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	new_meta_node->flags |= TypeFlag_IsStruct;
 	new_meta_node->declared_kind = declared_kind;
 	new_meta_node->declared_name = declared_name;
+	new_meta_node->import_extension = params->import_words[0];
+	new_meta_node->import_folder = params->import_words[1];
 
 	// The type it declares: a word no other struct took.
 	for(meta_node *other = current_meta_node;
@@ -2926,7 +2952,7 @@ generate_declared_types_table(u32 side)
 		return;
 	}
 
-	// A game's types: kind, number, word, struct (class_desc_t, class_desc.h).
+	// A game's types: kind, number, word, struct, and the texts it is made from if there are (class_desc_t, class_desc.h).
 	printf("static const class_desc_t k_game_types[] =\n{\n");
 	for(meta_node *node = first_parsed_meta_node();
 		node;
@@ -2935,7 +2961,12 @@ generate_declared_types_table(u32 side)
 		if(node->declared_kind != DeclaredKind_None)
 		{
 			char *kind = (node->declared_kind == DeclaredKind_Component) ? (char*)"ClassKind_Component" : (char*)"ClassKind_DataAsset";
-			printf("\t{ %s, GameType_%s, \"%s\", MetaType_%s },\n", kind, node->declared_name, node->declared_name, node->name);
+			printf("\t{ %s, GameType_%s, \"%s\", MetaType_%s", kind, node->declared_name, node->declared_name, node->name);
+			if(node->import_extension)
+			{
+				printf(", \".%s\", \"%s\"", node->import_extension, node->import_folder);
+			}
+			printf(" },\n");
 		}
 	}
 	printf("};\n");
@@ -3004,6 +3035,16 @@ internal_f u32
 check_callbacks(u32 side, bool b_has_file)
 {
 	u32 error_count = 0;
+	for(meta_node *node = first_parsed_meta_node();
+		node && !b_has_file;
+		node = node->next)
+	{
+		if(node->import_extension)
+		{
+			fprintf(stderr, "ERROR: %s is made from a text, but the tool was not asked for the file of who reads it (-c)\n", node->name);
+			++error_count;
+		}
+	}
 	for(callbacks_node *node = first_callbacks_node;
 		node;
 		node = node->next)
@@ -3108,6 +3149,33 @@ has_callbacks_of(u32 declared_kind)
 	return false;
 }
 
+/** Who reads the texts of each class with Import=(...): the prototype somebody writes, and the one the game's export calls, by the class. */
+internal_f void
+generate_text_imports()
+{
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(node->import_extension)
+		{
+			printf("\nstatic b32 %sImportText(engine_shared_data_t *shared_data, text_import_t *import);\n", node->declared_name);
+		}
+	}
+	printf("\nstatic b32\nGameImportText_Generated(engine_shared_data_t *shared_data, text_import_t *import)\n{\n");
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if(node->import_extension)
+		{
+			printf("\tif(import->asset_type == GameType_%s)\n\t{\n\t\treturn %sImportText(shared_data, import);\n\t}\n", node->declared_name,
+			       node->declared_name);
+		}
+	}
+	printf("\treturn false;\n}\n");
+}
+
 /** The file of callbacks, to stdout: for each one, the prototype of the function somebody writes, and the one the engine calls, that gives
  * it its struct with its type; then the tables. A table without rows is not written. */
 internal_f void
@@ -3161,6 +3229,10 @@ generate_callbacks(u32 side)
 		printf("};\n\nstatic const game_mode_callbacks_desc_t k_game_mode_callbacks[] =\n{\n");
 		generate_callbacks_rows(side, find_callbacks_kind(side, DeclaredKind_GameMode), (char*)"GameModeType_", true);
 		printf("};\n");
+	}
+	if(side == DeclaredSide_Game)
+	{
+		generate_text_imports();
 	}
 }
 
