@@ -17,6 +17,7 @@
  * Its pointers are put by whoever calls it: engine_shared_data_t, actor_t, a component, the state of a game mode (MY_STRUCT(GameMode=...)) and the
  * game's, MY_STRUCT(GameState). An event may be of a component or a Data Asset (Class=Unit) and have its own code before the blueprints'
  * (Implementation: somebody writes <name>_Implementation).
+ * Title="Say a dialog" is how people read a function in the editor: the files and the code only know its name.
  * With -t, the types the structs declare (MY_STRUCT(Component=Health), MY_STRUCT(DataAsset=Dialog)): their enum and names in types.h, and
  * their rows at the end of the output; engine or game says whose (their names and numbers). Without it, declaring a type is an error.
  * With -s, the file of sizes ("sizes { UNIT_CARDS_MAX 8 }"): a #define per size in sizes.h, and every MY_PROPERTY(ConfigSize) array has to
