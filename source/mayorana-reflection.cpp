@@ -15,7 +15,7 @@
  * REFLECTION_ONLY_FUNCTIONS defined, whoever includes the output gets only what the functions need to be called (their structs, the events'
  * bodies, the bridges): the tests, that compile the game's code but have the engine's reflection.
  * Its pointers are put by whoever calls it: engine_shared_data_t, actor_t, a component, the state of a game mode (MY_STRUCT(GameMode=...)) and the
- * game's, MY_STRUCT(GameState). An event may be of a component or a Data Asset (Class=Unit) and have its own code before the blueprints'
+ * game's, MY_STRUCT(GameState). An event may be of a component, a Data Asset or a game mode (Component=Unit) and have its own code before the blueprints'
  * (Implementation: somebody writes <name>_Implementation).
  * Title="Say a dialog" is how people read a function in the editor: the files and the code only know its name.
  * With -t, the types the structs declare (MY_STRUCT(Component=Health), MY_STRUCT(DataAsset=Dialog)): their enum and names in types.h, and
@@ -143,9 +143,10 @@ int main(int arg_num, char** args)
 		}
 	}
 	
-	g_reflection_error_count += check_declared_types(declared_side);
-	g_reflection_error_count += check_functions(declared_side);
-	g_reflection_error_count += check_callbacks(declared_side, callbacks_path != 0);
+	check_declared_types(declared_side);
+	check_member_types();
+	check_functions(declared_side);
+	check_callbacks(declared_side, callbacks_path != 0);
 	if(subsystem_types_path && !g_subsystems_node)
 	{
 		fprintf(stderr, "ERROR: no enum is marked MY_ENUM(Subsystems)\n");
@@ -153,9 +154,9 @@ int main(int arg_num, char** args)
 	}
 	if(sizes_path)
 	{
-		g_reflection_error_count += read_config_sizes(sizes_path);
+		read_config_sizes(sizes_path);
 	}
-	g_reflection_error_count += check_config_sizes(sizes_path != 0, sizes_path);
+	check_config_sizes(sizes_path != 0, sizes_path);
 	if(g_reflection_error_count > 0)
 	{
 		fprintf(stderr, "ERROR: %u reflection errors, nothing generated\n", g_reflection_error_count);

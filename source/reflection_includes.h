@@ -6,10 +6,44 @@
 ///
 
 #define MY_CLASS(...)
+
+/* Before a struct: its MY_PROPERTY members are saved, read and edited. MY_STRUCT(), or with what it is, separated by commas:
+ *     Component=Unit           data in an actor. The name is its word in the files and in the editor
+ *     DataAsset=Quest          data in a file of its own
+ *     GameMode=Battle          the state of a game mode: only its name is used, its members are not reflected
+ *     GameState                the state of the whole game: the same. Only one
+ *     Callbacks=(Begin, Update, End)   of a component or a game mode: the engine calls UnitOnUpdate (BattleModeOnUpdate). Without the word nobody calls it
+ *     Import=(txt, dialogs)    of a Data Asset: it can be made from the .txt of data/dialogs/, that DialogImportText reads
+ *     CustomPrinter            it is printed by its own function */
 #define MY_STRUCT(...)
+
+/* Before an enum, that has to say its type: enum enum_card : u32. Its values are saved by their names.
+ *     Subsystems, Given=Config the engine's enum of subsystems only */
 #define MY_ENUM(...)
+
+/* Before a member of a MY_STRUCT. Its type has to be reflected too; a list is a fixed array.
+ *     Required                 zero (or empty) is a mistake: the editor says it in red
+ *     ConfigSize               the size of the array is a name of the file of sizes (data/game_sizes.config)
+ *     enum                     the member holds an enum */
 #define MY_PROPERTY(...)
+
+/* Before the prototype of a function: a box of the blueprints. Its comment is the help of the box. What it can be: void, it does something; b32, a question
+ * with Yes and No; any other reflected type, a value. Its pointers go first and are put by the engine (blueprint_types.h).
+ *     Title="Heal the unit"    how people read it; without it, its name
+ *     Required=(amount)        these parameters at zero are a mistake: the box is in red
+ *     Assets=(dialog=Dialog)   this soft_asset_t parameter can only be a Dialog
+ *     Latent                   it takes a while (a pause, a dialog): returns b32, whether it is over. It is called every frame until it is, and only
+ *                              then comes the next box. The other blueprints and the other events of this one go on
+ *     Event                    the other way round, the code calls it and the blueprints begin with it. Only the prototype is written: its body is generated.
+ *                              Who hears it, one of these:
+ *         Component=Unit       the blueprint of that actor, if it has a Unit
+ *         DataAsset=Quest      the blueprint of that Quest (its member blueprint)
+ *         GameMode=Battle      the blueprint of the GameMode in use, if its rules are Battle's. GameMode alone: whichever they are (the engine's only)
+ *         (none of them)       the blueprint of that actor, whatever it has
+ *         Implementation       code of its own first: somebody writes <name>_Implementation */
 #define MY_FUNCTION(...)
+
+/* Before the prototype of a function of the engine: the game may call it. */
 #define MY_GAME_API(...)
 
 
