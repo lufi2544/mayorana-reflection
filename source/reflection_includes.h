@@ -43,6 +43,7 @@ enum member_flag : u32
 	MemberFlag_IsEnum = 1 << 1,
 	MemberFlag_IsEnumField = 1 << 2,
 	MemberFlag_IsArray = 1 << 3,  // a fixed array inside the struct (cards[8]): array_count elements of meta_type
+	MemberFlag_IsRequired = 1 << 4, // zero is a mistake (an array: with nothing in it): MY_PROPERTY(Required), MY_FUNCTION(Required=(amount))
 		
 	MemberFlag_Num,
 };
