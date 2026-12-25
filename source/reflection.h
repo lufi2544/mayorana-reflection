@@ -30,6 +30,8 @@ char* basic_meta_types [] =
 	"bool",	
 };
 
+struct meta_node;
+
 struct member_node
 {
 	char* type;
@@ -38,6 +40,7 @@ struct member_node
 	u32 flags;
 	char* array_size; // a fixed array (cards[UNIT_CARDS_MAX]): what is between its brackets; 0 if it is not one
 	bool b_config_size; // MY_PROPERTY(ConfigSize): array_size is a name of the file of sizes (-s), which the tool defines
+	meta_node *asset_class; // of a function's parameter: the Data Asset it can only be; 0 = any (check_function_assets)
 	
 	member_node *next;
 };
@@ -50,6 +53,7 @@ enum enum_declared_kind
 	DeclaredKind_Component, // data in an actor
 	DeclaredKind_DataAsset, // data in its own file (a game's only)
 	DeclaredKind_GameMode,  // the state of a game mode (a game's only): not reflected, its members are nobody's business
+	DeclaredKind_GameState, // MY_STRUCT(GameState), the state of the whole game: one, without a name, and not reflected either
 };
 
 /* Whose types the header of types (-t) writes: their names and numbers. */
@@ -80,19 +84,59 @@ struct meta_node
 };
 
 
+struct callbacks_node;
+
+/* Who gives a pointer that a function asks for: its struct says it. */
+enum enum_given_kind
+{
+	GivenKind_Unknown,    // nobody: an error
+	GivenKind_Call,       // blueprint_call_t: a Wait's only
+	GivenKind_SharedData, // engine_shared_data_t
+	GivenKind_Actor,      // actor_t: the one its box is about
+	GivenKind_Component,  // MY_STRUCT(Component=...): that actor's
+	GivenKind_DataAsset,  // MY_STRUCT(DataAsset=...): in an event of its class, whoever says it; in the rest, the one picked in its box, read
+	GivenKind_GameMode,   // MY_STRUCT(GameMode=...): the state of that mode, while it is the one in use
+	GivenKind_GameState,  // MY_STRUCT(GameState)
+	GivenKind_Memory,     // blueprint_memory_t: what the blueprint keeps for whoever runs it (the engine's functions only: a game does not have the type)
+};
+
+struct given_node
+{
+	char *type;
+	char *name;
+	u32 kind; // enum_given_kind, set when everything is parsed (check_functions)
+
+	given_node *next;
+};
+
+/* One of MY_FUNCTION(Assets=(dialog=Dialog)): this parameter can only be a Data Asset of this class. */
+struct function_asset_node
+{
+	char *parameter;
+	char *class_name;
+
+	function_asset_node *next;
+};
+
 /* A function marked MY_FUNCTION(): a box of the blueprints. Its parameters are a reflected struct like any other, function_<name>_t, that
  * the tool writes (its meta_node goes in the list with the rest). */
 struct function_node
 {
 	char *name;
 	char *help;             // the comment above it, in one line; "" = none
-	char *component_struct; // the component it is of (health_component_t: the pointer after the call); 0 = none
-	meta_node *component;   // that struct, found when everything is parsed (check_functions)
+	given_node *given;      // its pointers, in order: whoever calls it puts them (parse_function_parameters, check_functions)
+	char *class_name;       // MY_FUNCTION(Event, Class=Unit): the component or the Data Asset it is of; 0 = anybody's
+	meta_node *of_class;    // that struct; for the rest, its component (the pointer to one). Found when everything is parsed
+	callbacks_node *game_mode; // the mode whose state it asks for; 0 = none
+	bool b_actor;           // it asks for its actor
+	bool b_implementation;  // MY_FUNCTION(Event, Implementation): somebody writes <name>_Implementation, called before the blueprints
 	meta_node *parameters;  // its struct; 0 = it has none
 	bool b_question;        // it returns b32
 	char *result_type;      // it returns this, a value for the parameters of others; 0 = void, b32, or an event
 	bool b_wait;            // MY_FUNCTION(Wait)
 	bool b_event;           // MY_FUNCTION(Event): the tool writes its body
+	function_asset_node *assets; // MY_FUNCTION(Assets=(dialog=Dialog))
+	u32 loaded_count;       // its pointers to Data Assets: they are the first members of its struct, a soft_asset_t each
 
 	function_node *next;
 };
@@ -127,6 +171,8 @@ struct callbacks_node
 
 callbacks_node *first_callbacks_node = 0;
 callbacks_node *last_callbacks_node = 0;
+
+char *g_game_state_struct = 0; // the one marked MY_STRUCT(GameState), 0 = none
 
 /* A function marked MY_GAME_API(): the game may call it. */
 struct api_function_node
@@ -341,6 +387,16 @@ parse_reflection_params(tokenizer *_tokenizer, reflection_params *params)
 		if(token_equals(this_token, "CustomPrinter"))
 		{
 			params->flags |= TypeFlag_HasCustomPrinter;
+		}
+		else if(token_equals(this_token, "GameState"))
+		{
+			if(params->declared_kind != DeclaredKind_None)
+			{
+				fprintf(stderr, "ERROR: MY_STRUCT(...) declares two types (%s and GameState): one per struct\n", params->declared_name);
+				g_reflection_error_count++;
+			}
+			params->declared_kind = DeclaredKind_GameState;
+			params->declared_name = (char*)"GameState";
 		}
 		else if(token_equals(this_token, "Subsystems"))
 		{
@@ -894,6 +950,24 @@ parse_struct(tokenizer *_tokenizer, reflection_params *params)
 	token struct_type_token = get_token(_tokenizer);
 	u32 declared_kind = params->declared_kind;
 	char *declared_name = params->declared_name;
+
+	// The state of the game: only its name is used, by the functions that ask for it.
+	if(declared_kind == DeclaredKind_GameState)
+	{
+		if(params->callback_count > 0)
+		{
+			fprintf(stderr, "ERROR: MY_STRUCT(GameState) has no callbacks: the game's are its exports\n");
+			g_reflection_error_count++;
+		}
+		char *struct_name = copy_token_text(struct_type_token);
+		if(g_game_state_struct)
+		{
+			fprintf(stderr, "ERROR: %s and %s are both MY_STRUCT(GameState): there is only one\n", g_game_state_struct, struct_name);
+			g_reflection_error_count++;
+		}
+		g_game_state_struct = struct_name;
+		return;
+	}
 
 	// Whose functions the engine calls.
 	if((params->callback_count > 0) || (declared_kind == DeclaredKind_GameMode))
@@ -1569,11 +1643,20 @@ add_generated_struct(char *name)
 	return node;
 }
 
-/** What is between the parentheses of a marked function: "blueprint_call_t *call", then a pointer to its component if it is of one, then
- * its parameters, by value. False (said) if it is not that. */
+/** What is between the parentheses of a marked function: first the pointers, that whoever calls it puts (who gives each one, when everything
+ * is parsed), and then its parameters, by value. False (said) if it is not that. */
 internal_f bool
 parse_function_parameters(tokenizer *_tokenizer, function_node *function)
 {
+	// None at all.
+	tokenizer peek = *_tokenizer;
+	if(get_token(&peek).type == Token_CloseParen)
+	{
+		*_tokenizer = peek;
+		return true;
+	}
+
+	given_node *last_given = 0;
 	for(u32 idx = 0;;
 		++idx)
 	{
@@ -1587,32 +1670,34 @@ parse_function_parameters(tokenizer *_tokenizer, function_node *function)
 		}
 		token after_token = get_token(_tokenizer);
 		bool b_last = (after_token.type == Token_CloseParen);
-
-		if(idx == 0)
+		if((type_token.type != Token_Identifier) || (name_token.type != Token_Identifier) || (!b_last && (after_token.type != Token_Coma)))
 		{
-			if(!token_equals(type_token, "blueprint_call_t") || !b_pointer || (name_token.type != Token_Identifier) ||
-			   (!b_last && (after_token.type != Token_Coma)))
-			{
-				fprintf(stderr, "ERROR: %s: the first parameter of a MY_FUNCTION is a blueprint_call_t *call\n", function->name);
-				g_reflection_error_count++;
-				return false;
-			}
-		}
-		else if((type_token.type != Token_Identifier) || (name_token.type != Token_Identifier) || (!b_last && (after_token.type != Token_Coma)))
-		{
-			fprintf(stderr, "ERROR: %s: its parameter %u is not a type and a name (no arrays, no const, no defaults)\n", function->name, idx);
+			fprintf(stderr, "ERROR: %s: its parameter %u is not a type and a name (no arrays, no const, no defaults)\n", function->name, idx + 1);
 			g_reflection_error_count++;
 			return false;
 		}
-		else if(b_pointer && (idx == 1))
+
+		if(b_pointer)
 		{
-			function->component_struct = copy_token_text(type_token); // that it is a component, when everything is parsed
-		}
-		else if(b_pointer)
-		{
-			fprintf(stderr, "ERROR: %s: %.*s is a pointer: only its component can be one, right after the call\n", function->name,
-			        name_token.text_len, name_token.text);
-			g_reflection_error_count++;
+			if(function->parameters)
+			{
+				fprintf(stderr, "ERROR: %s: %.*s is a pointer after a value: the pointers go first\n", function->name, name_token.text_len,
+				        name_token.text);
+				g_reflection_error_count++;
+			}
+			given_node *given = (given_node*)malloc(sizeof(given_node));
+			*given = {};
+			given->type = copy_token_text(type_token);
+			given->name = copy_token_text(name_token);
+			if(last_given)
+			{
+				last_given->next = given;
+			}
+			else
+			{
+				function->given = given;
+			}
+			last_given = given;
 		}
 		else
 		{
@@ -1638,6 +1723,40 @@ parse_function_parameters(tokenizer *_tokenizer, function_node *function)
 	}
 }
 
+/** "=(dialog=Dialog, quest=Quest)", from after Assets: what each one can only be. False if it is not that: nothing is eaten. */
+internal_f bool
+parse_function_assets(tokenizer *_tokenizer, function_node *function)
+{
+	tokenizer peek = *_tokenizer;
+	if((get_token(&peek).type != Token_Equals) || (get_token(&peek).type != Token_OpenParen))
+	{
+		return false;
+	}
+	for(;;)
+	{
+		token parameter_token = get_token(&peek);
+		token equals_token = get_token(&peek);
+		token class_token = get_token(&peek);
+		token after_token = get_token(&peek);
+		bool b_last = (after_token.type == Token_CloseParen);
+		if((parameter_token.type != Token_Identifier) || (equals_token.type != Token_Equals) || (class_token.type != Token_Identifier) ||
+		   (!b_last && (after_token.type != Token_Coma)))
+		{
+			return false;
+		}
+		function_asset_node *asset = (function_asset_node*)malloc(sizeof(function_asset_node));
+		asset->parameter = copy_token_text(parameter_token);
+		asset->class_name = copy_token_text(class_token);
+		asset->next = function->assets;
+		function->assets = asset;
+		if(b_last)
+		{
+			*_tokenizer = peek;
+			return true;
+		}
+	}
+}
+
 /** From after the MY_FUNCTION token (at `macro_at` in the file): its parameters, and the prototype it marks. */
 internal_f void
 parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
@@ -1646,7 +1765,8 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	*function = {};
 	function->help = copy_comment_above(file_begin, macro_at);
 
-	// MY_FUNCTION(), MY_FUNCTION(Wait) or MY_FUNCTION(Event); a parameter the tool does not know is an error.
+	// MY_FUNCTION(), MY_FUNCTION(Wait, Assets=(dialog=Dialog)) or MY_FUNCTION(Event, Class=Unit, Implementation); a parameter the tool does not
+	// know is an error.
 	require_token(_tokenizer, Token_OpenParen);
 	for(;;)
 	{
@@ -1662,6 +1782,34 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		else if(token_equals(this_token, "Event"))
 		{
 			function->b_event = true;
+		}
+		else if(token_equals(this_token, "Implementation"))
+		{
+			function->b_implementation = true;
+		}
+		else if(token_equals(this_token, "Assets"))
+		{
+			if(!parse_function_assets(_tokenizer, function))
+			{
+				fprintf(stderr, "ERROR: Assets= is a list of parameters and their Data Asset: Assets=(dialog=Dialog)\n");
+				g_reflection_error_count++;
+				return;
+			}
+		}
+		else if(token_equals(this_token, "Class"))
+		{
+			// Only looked at until it is right: a missing name does not eat the ')'.
+			tokenizer peek = *_tokenizer;
+			token equals_token = get_token(&peek);
+			token class_token = get_token(&peek);
+			if((equals_token.type != Token_Equals) || (class_token.type != Token_Identifier))
+			{
+				fprintf(stderr, "ERROR: MY_FUNCTION(Class=...) needs the name of a component or a Data Asset after the '='\n");
+				g_reflection_error_count++;
+				continue;
+			}
+			*_tokenizer = peek;
+			function->class_name = copy_token_text(class_token);
 		}
 		else if(this_token.type != Token_Coma)
 		{
@@ -1716,9 +1864,14 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	}
 
 	// An event is said by the code and heard by the blueprints: its body only passes it on, and is written here (generate_function_events).
-	if(function->b_event && (function->b_wait || function->component_struct))
+	if(function->b_event && function->b_wait)
 	{
-		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) does not wait and is of no component\n", function->name);
+		fprintf(stderr, "ERROR: %s: a MY_FUNCTION(Event) does not wait\n", function->name);
+		g_reflection_error_count++;
+	}
+	if(!function->b_event && (function->class_name || function->b_implementation))
+	{
+		fprintf(stderr, "ERROR: %s: Class= and Implementation are only for a MY_FUNCTION(Event)\n", function->name);
 		g_reflection_error_count++;
 	}
 	if(function->b_event && (get_token(_tokenizer).type != Token_Semicolon))
@@ -1962,32 +2115,262 @@ is_reflected_type(char *type)
 	return false;
 }
 
-/** The marked functions, with everything parsed: finds the component of each one, and that its parameters and what it returns are reflected
- * types. Errors to stderr; the count of them. */
+/** The struct that declares a type (MY_STRUCT(Component=Health)), by its own name or, with b_by_word, by the one in the files. 0 = none. */
+internal_f meta_node*
+find_declared_struct(char *name, bool b_by_word)
+{
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		if((node->declared_kind != DeclaredKind_None) && (strcmp(b_by_word ? node->declared_name : node->name, name) == 0))
+		{
+			return node;
+		}
+	}
+	return 0;
+}
+
+/** Who gives this pointer (enum_given_kind): the engine's types it knows by name, and the marked ones. What it finds stays in the function. */
 internal_f u32
-check_functions()
+find_given_kind(function_node *function, char *type)
+{
+	if(strcmp(type, "blueprint_call_t") == 0)
+	{
+		return GivenKind_Call;
+	}
+	if(strcmp(type, "engine_shared_data_t") == 0)
+	{
+		return GivenKind_SharedData;
+	}
+	if(strcmp(type, "blueprint_memory_t") == 0)
+	{
+		return GivenKind_Memory;
+	}
+	if(strcmp(type, "actor_t") == 0)
+	{
+		function->b_actor = true;
+		return GivenKind_Actor;
+	}
+	if(g_game_state_struct && (strcmp(type, g_game_state_struct) == 0))
+	{
+		return GivenKind_GameState;
+	}
+	for(callbacks_node *node = first_callbacks_node;
+		node;
+		node = node->next)
+	{
+		if((node->declared_kind == DeclaredKind_GameMode) && (strcmp(node->struct_name, type) == 0))
+		{
+			function->game_mode = node;
+			return GivenKind_GameMode;
+		}
+	}
+	meta_node *node = find_declared_struct(type, false);
+	if(!node)
+	{
+		return GivenKind_Unknown;
+	}
+	return (node->declared_kind == DeclaredKind_Component) ? GivenKind_Component : GivenKind_DataAsset;
+}
+
+/** How many parameters it has, by value (and the Data Assets that are picked, once they are added). */
+internal_f u32
+count_function_parameters(function_node *function)
+{
+	u32 count = 0;
+	for(member_node *member = function->parameters ? function->parameters->member : 0;
+		member;
+		member = member->next)
+	{
+		++count;
+	}
+	return count;
+}
+
+/** A pointer to a Data Asset, in a function that is called by a blueprint: whoever makes the blueprint picks it, so it is a soft_asset_t in its
+ * struct too. They are its first members, in order. */
+internal_f void
+add_loaded_parameter(function_node *function, given_node *given, meta_node *asset_class)
+{
+	if(!function->parameters)
+	{
+		u32 size = (u32)strlen(function->name) + 16;
+		char *struct_name = (char*)malloc(size);
+		snprintf(struct_name, size, "function_%s_t", function->name);
+		function->parameters = add_generated_struct(struct_name);
+	}
+	member_node *member = (member_node*)malloc(sizeof(member_node));
+	*member = {};
+	member->type = (char*)"soft_asset_t";
+	member->name = given->name;
+	member->asset_class = asset_class;
+
+	// The members are still backwards: after the values, before the ones like it that were added already.
+	member_node **link = &function->parameters->member;
+	u32 value_count = count_function_parameters(function) - function->loaded_count;
+	for(u32 idx = 0;
+		idx < value_count;
+		++idx)
+	{
+		link = &(*link)->next;
+	}
+	member->next = *link;
+	*link = member;
+	++function->loaded_count;
+}
+
+/** What Assets= says, put in its parameters. Errors to stderr; the count of them. */
+internal_f u32
+check_function_assets(function_node *function)
 {
 	u32 error_count = 0;
+	for(function_asset_node *asset = function->assets;
+		asset;
+		asset = asset->next)
+	{
+		member_node *member = function->parameters ? function->parameters->member : 0;
+		while(member && (strcmp(member->name, asset->parameter) != 0))
+		{
+			member = member->next;
+		}
+		meta_node *asset_class = find_declared_struct(asset->class_name, true);
+		if(!member || (strcmp(member->type, "soft_asset_t") != 0) || member->asset_class)
+		{
+			fprintf(stderr, "ERROR: %s: Assets= says %s, and it has no soft_asset_t called that\n", function->name, asset->parameter);
+			++error_count;
+		}
+		else if(!asset_class || (asset_class->declared_kind != DeclaredKind_DataAsset))
+		{
+			fprintf(stderr, "ERROR: %s: there is no Data Asset called %s\n", function->name, asset->class_name);
+			++error_count;
+		}
+		else
+		{
+			member->asset_class = asset_class;
+		}
+	}
+	return error_count;
+}
+
+/** The pointers of a function that is called by a blueprint. Errors to stderr; the count of them. */
+internal_f u32
+check_function_given(function_node *function)
+{
+	u32 error_count = 0;
+	for(given_node *given = function->given;
+		given;
+		given = given->next)
+	{
+		// A Data Asset is picked in its box: there may be more than one.
+		given->kind = find_given_kind(function, given->type);
+		if(given->kind == GivenKind_DataAsset)
+		{
+			add_loaded_parameter(function, given, find_declared_struct(given->type, false));
+			continue;
+		}
+
+		// The rest, once each: of two components or two modes, the box could only have one.
+		for(given_node *other = function->given;
+			other != given;
+			other = other->next)
+		{
+			if(other->kind == given->kind)
+			{
+				fprintf(stderr, "ERROR: %s: %s and %s are the same kind of pointer: only one\n", function->name, other->name, given->name);
+				++error_count;
+			}
+		}
+		if(given->kind == GivenKind_Unknown)
+		{
+			fprintf(stderr, "ERROR: %s: nobody can give it %s, a %s: only engine_shared_data_t, actor_t, a component, a Data Asset, the "
+			        "state of a game mode or the one marked MY_STRUCT(GameState)\n", function->name, given->name, given->type);
+			++error_count;
+		}
+		if((given->kind == GivenKind_Call) && !function->b_wait)
+		{
+			fprintf(stderr, "ERROR: %s: blueprint_call_t is only for a MY_FUNCTION(Wait): ask for what it uses (engine_shared_data_t, actor_t...)\n",
+			        function->name);
+			++error_count;
+		}
+		if(given->kind == GivenKind_Component)
+		{
+			function->of_class = find_declared_struct(given->type, false);
+		}
+	}
+	return error_count;
+}
+
+/** The pointers of an event, that whoever says it puts: the shared data, the actor and, if it is of a Data Asset, that one (its member
+ * blueprint is who hears it). Errors to stderr; the count of them. */
+internal_f u32
+check_event_given(function_node *function)
+{
+	u32 error_count = 0;
+	if(function->class_name)
+	{
+		function->of_class = find_declared_struct(function->class_name, true);
+		if(!function->of_class)
+		{
+			fprintf(stderr, "ERROR: %s: there is no component or Data Asset called %s\n", function->name, function->class_name);
+			return 1;
+		}
+	}
+	bool b_data_asset = function->of_class && (function->of_class->declared_kind == DeclaredKind_DataAsset);
+	char *wanted[3] = { (char*)"engine_shared_data_t", (char*)"actor_t", b_data_asset ? function->of_class->name : 0 };
+	given_node *given = function->given;
+	for(u32 idx = 0;
+		(idx < ArrayCount(wanted)) && wanted[idx];
+		++idx)
+	{
+		if(!given || (strcmp(given->type, wanted[idx]) != 0))
+		{
+			fprintf(stderr, "ERROR: %s: the first parameters of this MY_FUNCTION(Event) are engine_shared_data_t *, actor_t *%s%s%s\n", function->name,
+			        b_data_asset ? ", " : "", b_data_asset ? function->of_class->name : "", b_data_asset ? " *" : "");
+			return error_count + 1;
+		}
+		given->kind = find_given_kind(function, given->type);
+		given = given->next;
+	}
+	if(given)
+	{
+		fprintf(stderr, "ERROR: %s: %s cannot be a pointer: what an event says goes by value\n", function->name, given->name);
+		++error_count;
+	}
+
+	// Who hears it.
+	bool b_blueprint = !b_data_asset;
+	for(member_node *member = b_data_asset ? function->of_class->member : 0;
+		member;
+		member = member->next)
+	{
+		b_blueprint = b_blueprint || ((strcmp(member->name, "blueprint") == 0) && (strcmp(member->type, "soft_asset_t") == 0));
+	}
+	if(!b_blueprint)
+	{
+		fprintf(stderr, "ERROR: %s: %s has no member \"soft_asset_t blueprint\", who would hear it\n", function->name, function->of_class->name);
+		++error_count;
+	}
+	return error_count;
+}
+
+/** The marked functions, with everything parsed: who gives each of their pointers, and that their parameters and what they return are
+ * reflected types. Errors to stderr; the count of them. */
+internal_f u32
+check_functions(u32 side)
+{
+	u32 error_count = 0;
+	if(g_game_state_struct && (side != DeclaredSide_Game))
+	{
+		fprintf(stderr, "ERROR: %s: only a game has a MY_STRUCT(GameState)\n", g_game_state_struct);
+		++error_count;
+	}
 	for(function_node *function = first_function_node;
 		function;
 		function = function->next)
 	{
-		for(meta_node *node = first_parsed_meta_node();
-			function->component_struct && node;
-			node = node->next)
-		{
-			if((node->declared_kind == DeclaredKind_Component) && (strcmp(node->name, function->component_struct) == 0))
-			{
-				function->component = node;
-			}
-		}
-		if(function->component_struct && !function->component)
-		{
-			fprintf(stderr, "ERROR: %s: %s is not a component (MY_STRUCT(Component=...)): only one can be a pointer\n", function->name,
-			        function->component_struct);
-			++error_count;
-		}
-
+		error_count += function->b_event ? check_event_given(function) : check_function_given(function);
+		error_count += check_function_assets(function);
 		for(member_node *member = function->parameters ? function->parameters->member : 0;
 			member;
 			member = member->next)
@@ -2048,24 +2431,33 @@ generate_function_structs()
 	}
 }
 
-/** The parameters of a function, forwards: idx 0 is the first one written, whichever way the list goes now. 0 after the last one. */
-internal_f u32
-count_function_parameters(function_node *function)
+/** The parameters of an event as they are written, "engine_shared_data_t *shared_data, actor_t *actor, s32 damage". After the pointers, the
+ * component it is of, if component is not 0: what its implementation gets. To stdout. */
+internal_f void
+generate_event_signature(function_node *function, meta_node *component)
 {
-	u32 count = 0;
+	for(given_node *given = function->given;
+		given;
+		given = given->next)
+	{
+		printf("%s%s *%s", (given == function->given) ? "" : ", ", given->type, given->name);
+	}
+	if(component)
+	{
+		printf(", %s *component", component->name);
+	}
 	for(member_node *member = function->parameters ? function->parameters->member : 0;
 		member;
 		member = member->next)
 	{
-		++count;
+		printf(", %s %s", member->type, member->name);
 	}
-	return count;
 }
 
-/** The body of each event: its parameters into their struct, and to the blueprints. To stdout, after the reflection (the lists of members
- * go forwards by then). */
+/** The body of each event: its component found, its implementation called and, then, its parameters into their struct and to the blueprints.
+ * To stdout, after the reflection (the lists of members go forwards by then). */
 internal_f void
-generate_function_events()
+generate_function_events(u32 side)
 {
 	for(function_node *function = first_function_node;
 		function;
@@ -2083,14 +2475,54 @@ generate_function_events()
 		{
 			continue;
 		}
-		printf("static u32\n%s(blueprint_call_t *call", function->name);
-		for(member_node *member = function->parameters ? function->parameters->member : 0;
-			member;
-			member = member->next)
+		meta_node *component = (function->of_class && (function->of_class->declared_kind == DeclaredKind_Component)) ? function->of_class : 0;
+		char *shared_data = function->given->name;
+		char *actor = function->given->next->name;
+		char *asset = (function->of_class && !component) ? function->given->next->next->name : 0;
+
+		// What somebody writes.
+		if(function->b_implementation)
 		{
-			printf(", %s %s", member->type, member->name);
+			printf("static void\n%s_Implementation(", function->name);
+			generate_event_signature(function, component);
+			printf(");\n\n");
 		}
+
+		printf("static u32\n%s(", function->name);
+		generate_event_signature(function, 0);
 		printf(")\n{\n");
+
+		// Its handle first: the implementation may destroy it.
+		printf("\tactor_handle_t blueprint_actor = %s ? %s->handle : ACTOR_HANDLE_NONE;\n", actor, actor);
+		if(component)
+		{
+			printf("\t%s *component = %s ? (%s*)ActorFindComponent(%s, (u8)%s%s) : 0;\n\tif(!component)\n\t{\n\t\treturn 0;\n\t}\n", component->name, actor,
+			       component->name, actor, (side == DeclaredSide_Engine) ? "ComponentType_" : "GameType_", component->declared_name);
+		}
+		if(function->b_implementation)
+		{
+			printf("\t%s_Implementation(", function->name);
+			for(given_node *given = function->given;
+				given;
+				given = given->next)
+			{
+				printf("%s%s", (given == function->given) ? "" : ", ", given->name);
+			}
+			printf(component ? ", component" : "");
+			for(member_node *member = function->parameters ? function->parameters->member : 0;
+				member;
+				member = member->next)
+			{
+				printf(", %s", member->name);
+			}
+			printf(");\n");
+		}
+
+		// Of a Data Asset: its blueprint, and nobody else's.
+		if(asset)
+		{
+			printf("\tif(!%s || NameIsNone(%s->blueprint.path))\n\t{\n\t\treturn 0;\n\t}\n", asset, asset);
+		}
 		if(function->parameters)
 		{
 			printf("\t%s parameters = {};\n", function->parameters->name);
@@ -2101,8 +2533,49 @@ generate_function_events()
 				printf("\tparameters.%s = %s;\n", member->name, member->name);
 			}
 		}
-		printf("\treturn BlueprintManagerSendEvent(SUBSYSTEM(call->shared_data, BlueprintManager), call, (char*)\"%s\", %s);\n}\n", function->name,
-		       function->parameters ? "&parameters" : "0");
+		printf("\treturn BlueprintManagerSendEvent(SUBSYSTEM(%s, BlueprintManager), blueprint_actor, %s%s, (char*)\"%s\", %s);\n}\n", shared_data,
+		       asset ? asset : "SOFT_ASSET_NONE", asset ? "->blueprint" : "", function->name, function->parameters ? "&parameters" : "0");
+	}
+}
+
+/** What a bridge passes for a pointer: from what it was given. asset_idx: which one it is of the Data Assets. To stdout. */
+internal_f void
+generate_given_argument(given_node *given, u32 asset_idx)
+{
+	switch(given->kind)
+	{
+		case GivenKind_Call:
+		{
+			printf("call");
+		} break;
+		case GivenKind_SharedData:
+		{
+			printf("call->shared_data");
+		} break;
+		case GivenKind_Actor:
+		{
+			printf("given->actor");
+		} break;
+		case GivenKind_Component:
+		{
+			printf("(%s*)given->component", given->type);
+		} break;
+		case GivenKind_DataAsset:
+		{
+			printf("(%s*)given->assets[%u]", given->type, asset_idx);
+		} break;
+		case GivenKind_GameMode:
+		{
+			printf("(%s*)given->mode_state", given->type);
+		} break;
+		case GivenKind_GameState:
+		{
+			printf("(%s*)call->context", given->type);
+		} break;
+		case GivenKind_Memory:
+		{
+			printf("(%s*)given->memory", given->type);
+		} break;
 	}
 }
 
@@ -2131,21 +2604,35 @@ generate_function_bridges(u32 side)
 		{
 			continue;
 		}
-		printf("\nstatic b32\nblueprint_bridge_%s(blueprint_call_t *call, void *component, void *parameters, void *result)\n{\n\t", function->name);
+		printf("\nstatic b32\nblueprint_bridge_%s(blueprint_call_t *call, blueprint_given_t *given, void *parameters, void *result)\n{\n\t", function->name);
 		if(function->result_type)
 		{
 			printf("*(%s*)result = ", function->result_type);
 		}
-		printf("%s%s(call", function->b_question ? "return " : "", function->name);
-		if(function->component)
+		printf("%s%s(", function->b_question ? "return " : "", function->name);
+		u32 asset_idx = 0;
+		for(given_node *given = function->given;
+			given;
+			given = given->next)
 		{
-			printf(", (%s*)component", function->component->name);
+			printf((given == function->given) ? "" : ", ");
+			generate_given_argument(given, asset_idx);
+			asset_idx += (given->kind == GivenKind_DataAsset) ? 1 : 0;
 		}
+
+		// Its values: its first members are the Data Assets it has already.
+		bool b_first = (function->given == 0);
+		u32 member_idx = 0;
 		for(member_node *member = function->parameters ? function->parameters->member : 0;
 			member;
 			member = member->next)
 		{
-			printf(", ((%s*)parameters)->%s", function->parameters->name, member->name);
+			if(member_idx++ < function->loaded_count)
+			{
+				continue;
+			}
+			printf("%s((%s*)parameters)->%s", b_first ? "" : ", ", function->parameters->name, member->name);
+			b_first = false;
 		}
 		printf(function->b_question ? ");\n}\n" : ");\n\treturn true;\n}\n");
 	}
@@ -2184,16 +2671,44 @@ generate_functions_table(u32 side)
 		             function->b_question ? (char*)"BlueprintFunction_Question" :
 		             function->result_type ? (char*)"BlueprintFunction_Value" : (char*)"BlueprintFunction_Action";
 		printf("\t{ %s, \"%s\", \"%s\", ", kind, function->name, function->help);
-		if(function->component)
+		if(function->of_class && (function->of_class->declared_kind == DeclaredKind_Component))
 		{
-			printf("%s%s, ", (side == DeclaredSide_Engine) ? "ComponentType_" : "GameType_", function->component->declared_name);
+			printf("%s%s, ", (side == DeclaredSide_Engine) ? "ComponentType_" : "GameType_", function->of_class->declared_name);
 		}
 		else
 		{
 			printf("0, ");
 		}
+		if(function->of_class && (function->of_class->declared_kind == DeclaredKind_DataAsset))
+		{
+			printf("%s%s, ", (side == DeclaredSide_Engine) ? "AssetType_" : "GameType_", function->of_class->declared_name);
+		}
+		else
+		{
+			printf("0, ");
+		}
+		printf(function->b_actor && !function->b_event ? "true, " : "false, "); // whoever says an event has its actor already
+		printf(function->game_mode ? "GameModeType_%s, " : "0, ", function->game_mode ? function->game_mode->declared_name : "");
 		printf("MetaType_%s, ", function->parameters ? function->parameters->name : "none");
 		printf("MetaType_%s, ", function->result_type ? function->result_type : "none");
+
+		// The class of each of its assets, in the order of its parameters.
+		bool b_classes = false;
+		for(member_node *member = function->parameters ? function->parameters->member : 0;
+			member;
+			member = member->next)
+		{
+			b_classes = b_classes || member->asset_class;
+		}
+		printf("{");
+		for(member_node *member = b_classes ? function->parameters->member : 0;
+			member;
+			member = member->next)
+		{
+			char *prefix = (side == DeclaredSide_Engine) ? (char*)"AssetType_" : (char*)"GameType_";
+			printf(" %s%s%s", member->asset_class ? prefix : "0", member->asset_class ? member->asset_class->declared_name : "", member->next ? "," : " ");
+		}
+		printf("}, %u, ", function->loaded_count);
 		if(function->b_event || (side != DeclaredSide_Engine))
 		{
 			printf("0 },\n"); // nobody calls an event from a blueprint; a game's code is apart
