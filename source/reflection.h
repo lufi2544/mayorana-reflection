@@ -159,6 +159,7 @@ struct function_node
 	function_asset_node *assets; // MY_FUNCTION(Assets=(dialog=Dialog))
 	function_required_node *required; // MY_FUNCTION(Required=(amount))
 	char *title;            // MY_FUNCTION(Title="Say a dialog"): how people read it; 0 = its name
+	char *category;         // MY_FUNCTION(Category=Credits): the group it is found in; 0 = its class
 	u32 loaded_count;       // its pointers to Data Assets: they are the first members of its struct, a soft_asset_t each
 
 	function_node *next;
@@ -1971,6 +1972,19 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 			*_tokenizer = peek;
 			function->title = copy_token_text(title_token);
 		}
+		else if(token_equals(this_token, "Category"))
+		{
+			tokenizer peek = *_tokenizer; // only looked at until it is right: a missing name does not eat the ')'
+			token equals_token = get_token(&peek);
+			token category_token = get_token(&peek);
+			if((equals_token.type != Token_Equals) || (category_token.type != Token_Identifier))
+			{
+				report_error(tokenizer_place(_tokenizer), (char*)"MY_FUNCTION(Category=...) needs a name after the '=': Category=Credits");
+				continue;
+			}
+			*_tokenizer = peek;
+			function->category = copy_token_text(category_token);
+		}
 		else if(declared_kind_of_word(this_token) != DeclaredKind_None)
 		{
 			// Whose event it is, with the word its struct says it is one. GameMode alone: of any of them.
@@ -1996,7 +2010,7 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		}
 		else if(this_token.type != Token_Coma)
 		{
-			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_FUNCTION parameter \"%.*s\" (Title=, Required=(), Assets=(), Latent, Event, "
+			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_FUNCTION parameter \"%.*s\" (Title=, Category=, Required=(), Assets=(), Latent, Event, "
 			             "and of an event Component=, DataAsset=, GameMode=, Implementation)",
 			             this_token.text_len, this_token.text);
 			skip_unknown_value(_tokenizer);
@@ -3016,6 +3030,14 @@ generate_functions_table(u32 side)
 		if(function->title)
 		{
 			printf(", \"%s\"", function->title);
+		}
+		else if(function->category)
+		{
+			printf(", 0"); // the category goes after it
+		}
+		if(function->category)
+		{
+			printf(", \"%s\"", function->category);
 		}
 		printf(" },\n");
 	}

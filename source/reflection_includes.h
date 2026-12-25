@@ -31,6 +31,7 @@
 /* Before the prototype of a function: a box of the blueprints. Its comment is the help of the box. What it can be: void, it does something; b32, a question
  * with Yes and No; any other reflected type, a value. Its pointers go first and are put by the engine (blueprint_types.h).
  *     Title="Heal the unit"    how people read it; without it, its name
+ *     Category=Credits         the group of the editor's menu it is found in; without it, its class: its component, or whose event it is
  *     Required=(amount)        these parameters at zero are a mistake: the box is in red
  *     Assets=(dialog=Dialog)   this soft_asset_t parameter can only be a Dialog
  *     Latent                   it takes a while (a pause, a dialog): returns b32, whether it is over. It is called every frame until it is, and only
