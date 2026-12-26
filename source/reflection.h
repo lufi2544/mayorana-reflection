@@ -157,6 +157,7 @@ struct function_node
 	bool b_question;        // it returns b32
 	char *result_type;      // it returns this, a value for the parameters of others; 0 = void, b32, or an event
 	bool b_latent;          // MY_FUNCTION(Latent)
+	bool b_action;          // MY_FUNCTION(Action): it does something, and gives what it made too
 	bool b_event;           // MY_FUNCTION(Event): the tool writes its body
 	function_asset_node *assets; // MY_FUNCTION(Assets=(dialog=Dialog))
 	function_required_node *required; // MY_FUNCTION(Required=(amount))
@@ -1942,6 +1943,10 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		{
 			function->b_latent = true;
 		}
+		else if(token_equals(this_token, "Action"))
+		{
+			function->b_action = true;
+		}
 		else if(token_equals(this_token, "Event"))
 		{
 			function->b_event = true;
@@ -2018,7 +2023,7 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		}
 		else if(this_token.type != Token_Coma)
 		{
-			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_FUNCTION parameter \"%.*s\" (Title=, Category=, Required=(), Assets=(), Latent, Event, "
+			report_error(tokenizer_place(_tokenizer), (char*)"unknown MY_FUNCTION parameter \"%.*s\" (Title=, Category=, Required=(), Assets=(), Latent, Action, Event, "
 			             "and of an event Component=, DataAsset=, GameMode=, Implementation)",
 			             this_token.text_len, this_token.text);
 			skip_unknown_value(_tokenizer);
@@ -2060,6 +2065,11 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 	if(function->b_latent && !function->b_question)
 	{
 		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION(Latent) returns b32, whether it is over", function->name);
+	}
+	if(function->b_action && (!function->result_type || function->b_latent))
+	{
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION(Action) does something and gives a value: it returns a reflected type (without one, it is an action already)",
+		             function->name);
 	}
 	if(!parse_function_parameters(_tokenizer, function))
 	{
@@ -2798,6 +2808,11 @@ generate_function_events(u32 side)
 			printf("static_assert(sizeof(%s) <= BLUEPRINT_PARAMETERS_SIZE_MAX, \"The parameters of %s are too big (BLUEPRINT_PARAMETERS_SIZE_MAX)\");\n",
 			       function->parameters->name, function->name);
 		}
+		if(function->b_action)
+		{
+			printf("static_assert(sizeof(%s) <= BLUEPRINT_MADE_SIZE_MAX, \"What %s gives is too big to be kept (BLUEPRINT_MADE_SIZE_MAX)\");\n",
+			       function->result_type, function->name);
+		}
 		if(!function->b_event)
 		{
 			continue;
@@ -3045,7 +3060,7 @@ generate_functions_table(u32 side)
 		char *kind = function->b_event ? (char*)"BlueprintFunction_Event" :
 		             function->b_latent ? (char*)"BlueprintFunction_Latent" :
 		             function->b_question ? (char*)"BlueprintFunction_Question" :
-		             function->result_type ? (char*)"BlueprintFunction_Value" : (char*)"BlueprintFunction_Action";
+		             (function->result_type && !function->b_action) ? (char*)"BlueprintFunction_Value" : (char*)"BlueprintFunction_Action";
 		printf("\t{ %s, \"%s\", \"%s\", ", kind, function->name, function->help);
 		if(function->of_class && (function->of_class->declared_kind == DeclaredKind_Component))
 		{
