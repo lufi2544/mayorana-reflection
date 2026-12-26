@@ -59,7 +59,7 @@ enum enum_declared_kind
 {
 	DeclaredKind_None,
 	DeclaredKind_Component, // data in an actor
-	DeclaredKind_DataAsset, // data in its own file (a game's only)
+	DeclaredKind_DataAsset, // data in its own file
 	DeclaredKind_GameMode,  // the state of a game mode (a game's only): not reflected, its members are nobody's business
 	DeclaredKind_GameState, // MY_STRUCT(GameState), the state of the whole game: one, without a name, and not reflected either
 };
@@ -160,7 +160,8 @@ struct function_node
 	function_required_node *required; // MY_FUNCTION(Required=(amount))
 	char *title;            // MY_FUNCTION(Title="Say a dialog"): how people read it; 0 = its name
 	char *category;         // MY_FUNCTION(Category=Credits): the group it is found in; 0 = its class
-	u32 loaded_count;       // its pointers to Data Assets: they are the first members of its struct, a soft_asset_t each
+	u32 loaded_count;       // its pointers to Data Assets: they are the first members of its struct, a soft_asset_t each. Of an event, 1 if its
+	                        // Data Asset has Inputs: the object it is about, an object_handle_t
 
 	function_node *next;
 };
@@ -243,6 +244,7 @@ global const flag_name MemberFlagNames[] =
 	{ MemberFlag_IsEnumField, "MemberFlag_IsEnumField" },
 	{ MemberFlag_IsArray, "MemberFlag_IsArray" },
 	{ MemberFlag_IsRequired, "MemberFlag_IsRequired" },
+	{ MemberFlag_IsInput, "MemberFlag_IsInput" },
 };
 
 global flag_name TypeFlagNames[] = 
@@ -585,7 +587,7 @@ tokenizer_move_to(tokenizer *_tokenizer, enum_token_type target_token)
 
 
 /** What MY_PROPERTY( ... ) says about its member, up to its ')': "enum" (a flag), "ConfigSize" (its array's size is in the file of
- * sizes), "Required" (a flag: zero is a mistake), separated by commas. */
+ * sizes), "Required" (a flag: zero is a mistake), "Input" (a flag: who creates an object of it can say another value), separated by commas. */
 internal_f void
 parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags, bool *b_config_size)
 {
@@ -616,13 +618,17 @@ parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags,
 		{
 			(*member_flags) |= MemberFlag_IsRequired;
 		}
+		else if(token_equals(this_token, "Input"))
+		{
+			(*member_flags) |= MemberFlag_IsInput;
+		}
 		else if(token_equals(this_token, "ConfigSize"))
 		{
 			*b_config_size = true;
 		}
 		else
 		{
-			report_error(tokenizer_place(_tokenizer), (char*)"%s: unknown MY_PROPERTY parameter \"%.*s\" (Required, ConfigSize, enum)", struct_name, this_token.text_len, this_token.text);
+			report_error(tokenizer_place(_tokenizer), (char*)"%s: unknown MY_PROPERTY parameter \"%.*s\" (Required, Input, ConfigSize, enum)", struct_name, this_token.text_len, this_token.text);
 			skip_unknown_value(_tokenizer);
 		}
 	}
@@ -2254,7 +2260,7 @@ first_parsed_meta_node()
 	return first;
 }
 
-/** What the side allows: no -t declares nothing, an engine declares only components. */
+/** What the side allows: no -t declares nothing, and the texts a Data Asset is made from are read by a game. */
 internal_f void
 check_declared_types(u32 side)
 {
@@ -2271,9 +2277,9 @@ check_declared_types(u32 side)
 			report_error(node->place, (char*)"%s declares the type %s, but the tool was not asked for a header of types (-t)", node->name,
 			        node->declared_name);
 		}
-		else if((side == DeclaredSide_Engine) && (node->declared_kind != DeclaredKind_Component))
+		else if((side == DeclaredSide_Engine) && node->import_extension)
 		{
-			report_error(node->place, (char*)"%s declares the Data Asset %s: only a game declares Data Assets", node->name, node->declared_name);
+			report_error(node->place, (char*)"%s: only a game has Data Assets made from a text (Import=)", node->name);
 		}
 	}
 }
@@ -2376,8 +2382,24 @@ count_function_parameters(function_node *function)
 	return count;
 }
 
+/** Whether whoever asks for this Data Asset can say other values for it: it has a MY_PROPERTY(Input), or the ones of its blueprint. */
+internal_f bool
+has_inputs(meta_node *asset_class)
+{
+	for(member_node *member = asset_class->member;
+		member;
+		member = member->next)
+	{
+		if((member->flags & MemberFlag_IsInput) || (strcmp(member->type, "object_input_t") == 0))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 /** A pointer to a Data Asset, in a function that is called by a blueprint: whoever makes the blueprint picks it, so it is a soft_asset_t in its
- * struct too. They are its first members, in order. */
+ * struct too. They are its first members, in order. Of an event, that says one that is there: its object_handle_t. */
 internal_f void
 add_loaded_parameter(function_node *function, given_node *given, meta_node *asset_class)
 {
@@ -2390,7 +2412,7 @@ add_loaded_parameter(function_node *function, given_node *given, meta_node *asse
 	}
 	member_node *member = (member_node*)malloc(sizeof(member_node));
 	*member = {};
-	member->type = (char*)"soft_asset_t";
+	member->type = function->b_event ? (char*)"object_handle_t" : (char*)"soft_asset_t";
 	member->name = given->name;
 	member->asset_class = asset_class;
 
@@ -2580,6 +2602,10 @@ check_event_given(function_node *function, u32 side)
 			return;
 		}
 		given->kind = find_given_kind(function, given->type);
+		if((given->kind == GivenKind_DataAsset) && has_inputs(function->of_class))
+		{
+			add_loaded_parameter(function, given, function->of_class);
+		}
 		given = given->next;
 	}
 	if(given)
@@ -2702,6 +2728,20 @@ generate_function_structs()
 	}
 }
 
+/** Its first parameter by value: after the ones of its Data Assets. The lists of members go forwards by then. */
+internal_f member_node*
+first_value_member(function_node *function)
+{
+	member_node *member = function->parameters ? function->parameters->member : 0;
+	for(u32 idx = 0;
+		idx < function->loaded_count;
+		++idx)
+	{
+		member = member->next;
+	}
+	return member;
+}
+
 /** The parameters of an event as they are written, "engine_shared_data_t *shared_data, actor_t *actor, s32 damage". After the pointers, the
  * component it is of, if component is not 0: what its implementation gets. To stdout. */
 internal_f void
@@ -2717,7 +2757,7 @@ generate_event_signature(function_node *function, meta_node *component)
 	{
 		printf(", %s *component", component->name);
 	}
-	for(member_node *member = function->parameters ? function->parameters->member : 0;
+	for(member_node *member = first_value_member(function);
 		member;
 		member = member->next)
 	{
@@ -2791,7 +2831,7 @@ generate_function_events(u32 side)
 				printf("%s%s", (given == function->given) ? "" : ", ", given->name);
 			}
 			printf(component ? ", component" : "");
-			for(member_node *member = function->parameters ? function->parameters->member : 0;
+			for(member_node *member = first_value_member(function);
 				member;
 				member = member->next)
 			{
@@ -2816,7 +2856,11 @@ generate_function_events(u32 side)
 		if(function->parameters)
 		{
 			printf("\t%s parameters = {};\n", function->parameters->name);
-			for(member_node *member = function->parameters->member;
+			if(function->loaded_count > 0)
+			{
+				printf("\tparameters.%s = ObjectManagerHandleOf(SUBSYSTEM(%s, ObjectManager), %s);\n", asset, shared_data, asset);
+			}
+			for(member_node *member = first_value_member(function);
 				member;
 				member = member->next)
 			{
@@ -2928,15 +2972,10 @@ generate_function_bridges(u32 side)
 
 		// Its values: its first members are the Data Assets it has already.
 		bool b_first = (function->given == 0);
-		u32 member_idx = 0;
-		for(member_node *member = function->parameters ? function->parameters->member : 0;
+		for(member_node *member = first_value_member(function);
 			member;
 			member = member->next)
 		{
-			if(member_idx++ < function->loaded_count)
-			{
-				continue;
-			}
 			printf("%s((%s*)parameters)->%s", b_first ? "" : ", ", function->parameters->name, member->name);
 			b_first = false;
 		}
@@ -3059,7 +3098,8 @@ generate_declared_types_header(u32 side)
 		node;
 		node = node->next)
 	{
-		if(node->declared_kind == DeclaredKind_None)
+		// The engine's Data Assets are numbered with its other assets, by hand (enum_asset_type).
+		if((node->declared_kind == DeclaredKind_None) || (b_engine && (node->declared_kind != DeclaredKind_Component)))
 		{
 			continue;
 		}
@@ -3108,8 +3148,8 @@ generate_declared_types_header(u32 side)
 		{
 			continue;
 		}
-		char *prefix = b_engine ? (char*)"component_" :
-		               (node->declared_kind == DeclaredKind_Component) ? (char*)"game_component_" : (char*)"asset_";
+		char *prefix = (node->declared_kind == DeclaredKind_DataAsset) ? (char*)"asset_" :
+		               b_engine ? (char*)"component_" : (char*)"game_component_";
 		printf("struct %s;\ntypedef %s %s%s_t;\n", node->name, node->name, prefix, node->declared_name);
 	}
 }
@@ -3144,7 +3184,7 @@ generate_declared_types_table(u32 side)
 			node;
 			node = node->next)
 		{
-			if(node->declared_kind != DeclaredKind_None)
+			if(node->declared_kind == DeclaredKind_Component)
 			{
 				printf("\t{ ComponentType_%s, \"%s\", MetaType_%s, sizeof(%s) },\n", node->declared_name, node->declared_name, node->name,
 				       node->name);
@@ -3156,7 +3196,7 @@ generate_declared_types_table(u32 side)
 			node;
 			node = node->next)
 		{
-			if(node->declared_kind != DeclaredKind_None)
+			if(node->declared_kind == DeclaredKind_Component)
 			{
 				printf("static_assert(sizeof(%s) <= MAX_COMPONENT_SIZE, \"%s does not fit in a component slot\");\n", node->name, node->name);
 			}

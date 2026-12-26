@@ -24,6 +24,7 @@
 
 /* Before a member of a MY_STRUCT. Its type has to be reflected too; a list is a fixed array.
  *     Required                 zero (or empty) is a mistake: the editor says it in red
+ *     Input                    of a Data Asset with a blueprint: the box that asks for one shows it, and its value there goes over the asset's
  *     ConfigSize               the size of the array is a name of the file of sizes (data/game_sizes.config)
  *     enum                     the member holds an enum */
 #define MY_PROPERTY(...)
@@ -39,7 +40,7 @@
  *     Event                    the other way round, the code calls it and the blueprints begin with it. Only the prototype is written: its body is generated.
  *                              Who hears it, one of these:
  *         Component=Unit       the blueprint of that actor, if it has a Unit
- *         DataAsset=Quest      the blueprint of that Quest (its member blueprint)
+ *         DataAsset=Quest      the blueprint of that Quest (its member blueprint). If it has an Input, its boxes can read the object too
  *         GameMode=Battle      the blueprint of the GameMode in use, if its rules are Battle's. GameMode alone: whichever they are (the engine's only)
  *         (none of them)       the blueprint of that actor, whatever it has
  *         Implementation       code of its own first: somebody writes <name>_Implementation */
@@ -80,6 +81,7 @@ enum member_flag : u32
 	MemberFlag_IsEnumField = 1 << 2,
 	MemberFlag_IsArray = 1 << 3,  // a fixed array inside the struct (cards[8]): array_count elements of meta_type
 	MemberFlag_IsRequired = 1 << 4, // zero is a mistake (an array: with nothing in it): MY_PROPERTY(Required), MY_FUNCTION(Required=(amount))
+	MemberFlag_IsInput = 1 << 5,    // whoever creates an object of this struct can say another value: MY_PROPERTY(Input)
 		
 	MemberFlag_Num,
 };
