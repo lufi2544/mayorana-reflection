@@ -109,6 +109,7 @@ enum enum_given_kind
 	GivenKind_GameMode,   // MY_STRUCT(GameMode=...): the state of that mode, while it is the one in use
 	GivenKind_GameState,  // MY_STRUCT(GameState)
 	GivenKind_Memory,     // blueprint_memory_t: what the blueprint keeps for whoever runs it (the engine's functions only: a game does not have the type)
+	GivenKind_Widget,     // widget_t: the one whose blueprint it is (the engine's functions only, too)
 };
 
 struct given_node
@@ -150,6 +151,7 @@ struct function_node
 	meta_node *of_class;    // that struct; for the rest, its component (the pointer to one). Found when everything is parsed
 	callbacks_node *game_mode; // the mode whose state it asks for; 0 = none
 	bool b_actor;           // it asks for its actor
+	bool b_widget;          // it asks for its widget. An event: only that widget's blueprint hears it
 	bool b_implementation;  // MY_FUNCTION(Event, Implementation): somebody writes <name>_Implementation, called before the blueprints
 	meta_node *parameters;  // its struct; 0 = it has none
 	bool b_question;        // it returns b32
@@ -2346,6 +2348,11 @@ find_given_kind(function_node *function, char *type)
 		function->b_actor = true;
 		return GivenKind_Actor;
 	}
+	if(strcmp(type, "widget_t") == 0)
+	{
+		function->b_widget = true;
+		return GivenKind_Widget;
+	}
 	if(g_game_state_struct && (strcmp(type, g_game_state_struct) == 0))
 	{
 		return GivenKind_GameState;
@@ -2575,7 +2582,8 @@ find_event_owner(function_node *function, u32 side)
 }
 
 /** The pointers of an event, that whoever says it puts: the shared data, the actor and, if it is of a Data Asset, that one (its member
- * blueprint is who hears it). One of a game mode has no actor: the shared data and the state of that mode. */
+ * blueprint is who hears it). One of a game mode has no actor: the shared data and the state of that mode. One of a widget neither: the shared data
+ * and its widget_t, that is all it has to say. */
 internal_f void
 check_event_given(function_node *function, u32 side)
 {
@@ -2590,6 +2598,10 @@ check_event_given(function_node *function, u32 side)
 		wanted[1] = function->game_mode ? function->game_mode->struct_name : 0;
 	}
 	given_node *given = function->given;
+	if((function->of_kind == DeclaredKind_None) && given && given->next && (strcmp(given->next->type, "widget_t") == 0))
+	{
+		wanted[1] = given->next->type;
+	}
 	for(u32 idx = 0;
 		(idx < ArrayCount(wanted)) && wanted[idx];
 		++idx)
@@ -2668,6 +2680,10 @@ check_functions(u32 side)
 		else
 		{
 			check_function_given(function);
+		}
+		if(function->b_widget && (side != DeclaredSide_Engine))
+		{
+			report_error(function->place, (char*)"%s: only the engine's functions can ask for a widget_t: a game has its handle (widget_handle_t)", function->name);
 		}
 		check_function_assets(function);
 		check_function_required(function);
@@ -2788,7 +2804,8 @@ generate_function_events(u32 side)
 		}
 		meta_node *component = (function->of_class && (function->of_class->declared_kind == DeclaredKind_Component)) ? function->of_class : 0;
 		char *shared_data = function->given->name;
-		char *actor = (function->of_kind == DeclaredKind_GameMode) ? 0 : function->given->next->name;
+		char *widget = function->b_widget ? function->given->next->name : 0;
+		char *actor = (widget || (function->of_kind == DeclaredKind_GameMode)) ? 0 : function->given->next->name;
 		char *asset = (function->of_class && !component) ? function->given->next->next->name : 0;
 
 		// What somebody writes.
@@ -2815,6 +2832,10 @@ generate_function_events(u32 side)
 		if(actor)
 		{
 			printf("\tactor_handle_t blueprint_actor = %s ? %s->handle : ACTOR_HANDLE_NONE;\n", actor, actor);
+		}
+		if(widget)
+		{
+			printf("\twidget_handle_t blueprint_widget = WidgetManagerHandleOf(SUBSYSTEM(%s, WidgetManager), %s);\n", shared_data, widget);
 		}
 		if(component)
 		{
@@ -2867,6 +2888,12 @@ generate_function_events(u32 side)
 				printf("\tparameters.%s = %s;\n", member->name, member->name);
 			}
 		}
+		if(widget)
+		{
+			printf("\treturn BlueprintManagerSendWidgetEvent(SUBSYSTEM(%s, BlueprintManager), blueprint_widget, (char*)\"%s\", %s);\n}\n", shared_data,
+			       function->name, function->parameters ? "&parameters" : "0");
+			continue;
+		}
 		printf("\treturn BlueprintManagerSendEvent(SUBSYSTEM(%s, BlueprintManager), %s, %s%s, (char*)\"%s\", %s);\n}\n", shared_data,
 		       actor ? "blueprint_actor" : "ACTOR_HANDLE_NONE", (function->of_kind == DeclaredKind_GameMode) ? "mode_blueprint" : asset ? asset : "SOFT_ASSET_NONE", asset ? "->blueprint" : "", function->name, function->parameters ? "&parameters" : "0");
 	}
@@ -2909,6 +2936,10 @@ generate_given_argument(given_node *given, u32 asset_idx)
 		case GivenKind_Memory:
 		{
 			printf("(%s*)given->memory", given->type);
+		} break;
+		case GivenKind_Widget:
+		{
+			printf("(%s*)given->widget", given->type);
 		} break;
 	}
 }
@@ -3031,6 +3062,10 @@ generate_functions_table(u32 side)
 		else if((function->of_kind == DeclaredKind_GameMode) && !function->game_mode)
 		{
 			printf("AssetType_GameMode, "); // of one of the game's, the engine puts it: a game does not know its classes
+		}
+		else if(function->b_widget)
+		{
+			printf("AssetType_Widget, ");
 		}
 		else
 		{
