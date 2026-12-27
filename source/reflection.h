@@ -2115,6 +2115,22 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		return;
 	}
 
+	// Whoever says an event gives it the shared data, that only the body written here uses: it is put here, first, and nobody writes it.
+	if(function->b_event && function->given && (strcmp(function->given->type, "engine_shared_data_t") == 0))
+	{
+		report_error(tokenizer_place(_tokenizer), (char*)"%s: a MY_FUNCTION(Event) does not say engine_shared_data_t *%s: the reflection tool adds it, first", function->name,
+		             function->given->name);
+	}
+	else if(function->b_event)
+	{
+		given_node *shared_data = (given_node*)malloc(sizeof(given_node));
+		*shared_data = {};
+		shared_data->type = (char*)"engine_shared_data_t";
+		shared_data->name = (char*)"shared_data";
+		shared_data->next = function->given;
+		function->given = shared_data;
+	}
+
 	// An event is said by the code and heard by the blueprints: its body only passes it on, and is written here (generate_function_events).
 	if(function->b_event && function->b_latent)
 	{
@@ -2686,7 +2702,7 @@ find_event_owner(function_node *function, u32 side)
 	return false;
 }
 
-/** The pointers of an event, that whoever says it puts: the shared data, the actor and, if it is of a Data Asset, that one (its member
+/** The pointers of an event, that whoever says it puts: the shared data (added by parse_function), the actor and, if it is of a Data Asset, that one (its member
  * blueprint is who hears it). One of a game mode has no actor: the shared data and the state of that mode. One of a widget neither: the shared data
  * and its widget_t, that is all it has to say. */
 internal_f void
@@ -2713,8 +2729,8 @@ check_event_given(function_node *function, u32 side)
 	{
 		if(!given || (strcmp(given->type, wanted[idx]) != 0))
 		{
-			report_error(function->place, (char*)"%s: the first parameters of this MY_FUNCTION(Event) are engine_shared_data_t *%s%s%s%s%s%s", function->name,
-			        wanted[1] ? ", " : "", wanted[1] ? wanted[1] : "", wanted[1] ? " *" : "",
+			report_error(function->place, (char*)"%s: the first parameters of this MY_FUNCTION(Event) are %s%s%s%s%s", function->name,
+			        wanted[1] ? wanted[1] : "", wanted[1] ? " *" : "",
 			        wanted[2] ? ", " : "", wanted[2] ? wanted[2] : "", wanted[2] ? " *" : "");
 			return;
 		}
