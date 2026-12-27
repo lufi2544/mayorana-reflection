@@ -159,6 +159,7 @@ int main(int arg_num, char** args)
 	
 	check_declared_types(declared_side);
 	check_member_types();
+	check_member_assets();
 	check_functions(declared_side);
 	check_callbacks(declared_side, callbacks_path != 0);
 	if(project)
@@ -195,7 +196,7 @@ int main(int arg_num, char** args)
 	printf("\n#endif // REFLECTION_ONLY_FUNCTIONS\n\n");
 	generate_function_structs(); // before generate_member_definition_for_reflected, which turns the members round
 	printf("\n#ifndef REFLECTION_ONLY_FUNCTIONS\n");
-	generate_member_definition_for_reflected();
+	generate_member_definition_for_reflected(declared_side);
 	generate_type_definition_for_reflected();
 	generate_type_definition_table();
 	if(types_path)

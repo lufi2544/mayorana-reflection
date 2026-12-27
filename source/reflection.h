@@ -48,7 +48,7 @@ struct member_node
 	u32 flags;
 	char* array_size; // a fixed array (cards[UNIT_CARDS_MAX]): what is between its brackets; 0 if it is not one
 	bool b_config_size; // MY_PROPERTY(ConfigSize): array_size is a name of the file of sizes (-s), which the tool defines
-	meta_node *asset_class; // of a function's parameter: the Data Asset it can only be; 0 = any (check_function_assets)
+	char *asset_name; // the class of asset it can only be: MY_PROPERTY(Asset=Sound), or Assets= of its function; 0 = any (print_asset_type)
 	
 	member_node *next;
 };
@@ -121,7 +121,7 @@ struct given_node
 	given_node *next;
 };
 
-/* One of MY_FUNCTION(Assets=(dialog=Dialog)): this parameter can only be a Data Asset of this class. */
+/* One of MY_FUNCTION(Assets=(dialog=Dialog)): this parameter can only be an asset of this class. */
 struct function_asset_node
 {
 	char *parameter;
@@ -590,11 +590,13 @@ tokenizer_move_to(tokenizer *_tokenizer, enum_token_type target_token)
 
 
 /** What MY_PROPERTY( ... ) says about its member, up to its ')': "enum" (a flag), "ConfigSize" (its array's size is in the file of
- * sizes), "Required" (a flag: zero is a mistake), "Input" (a flag: who creates an object of it can say another value), separated by commas. */
+ * sizes), "Required" (a flag: zero is a mistake), "Input" (a flag: who creates an object of it can say another value), "Asset=<Class>" (the only
+ * class its soft_asset_t can be: check_member_assets), separated by commas. */
 internal_f void
-parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags, bool *b_config_size)
+parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags, bool *b_config_size, char **asset_name)
 {
 	*b_config_size = false;
+	*asset_name = 0;
 	for(;;)
 	{
 		token this_token = get_token(_tokenizer);
@@ -629,9 +631,22 @@ parse_member_params(tokenizer *_tokenizer, char *struct_name, u32 *member_flags,
 		{
 			*b_config_size = true;
 		}
+		else if(token_equals(this_token, "Asset"))
+		{
+			tokenizer peek = *_tokenizer; // only looked at until it is right: a missing name does not eat the ')'
+			token equals_token = get_token(&peek);
+			token class_token = get_token(&peek);
+			if((equals_token.type != Token_Equals) || (class_token.type != Token_Identifier))
+			{
+				report_error(tokenizer_place(_tokenizer), (char*)"%s: MY_PROPERTY(Asset=...) needs a class of asset after the '=': Asset=Sound", struct_name);
+				continue;
+			}
+			*_tokenizer = peek;
+			*asset_name = copy_token_text(class_token);
+		}
 		else
 		{
-			report_error(tokenizer_place(_tokenizer), (char*)"%s: unknown MY_PROPERTY parameter \"%.*s\" (Required, Input, ConfigSize, enum)", struct_name, this_token.text_len, this_token.text);
+			report_error(tokenizer_place(_tokenizer), (char*)"%s: unknown MY_PROPERTY parameter \"%.*s\" (Required, Input, Asset=, ConfigSize, enum)", struct_name, this_token.text_len, this_token.text);
 			skip_unknown_value(_tokenizer);
 		}
 	}
@@ -795,7 +810,8 @@ generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta
 				u32 member_flags = 0;
 				bool b_config_size = false;
 				char *struct_name = _struct_meta ? _struct_meta->name : (char*)"?";
-				parse_member_params(_tokenizer, struct_name, &member_flags, &b_config_size);
+				char *asset_name = 0;
+				parse_member_params(_tokenizer, struct_name, &member_flags, &b_config_size, &asset_name);
 				
 				token member_type_token = get_token(_tokenizer);
 				
@@ -842,6 +858,7 @@ generate_member_definition(tokenizer *_tokenizer, token _struct_type_token, meta
 							
 							this_member->flags = member_flags;
 							this_member->b_config_size = b_config_size;
+							this_member->asset_name = asset_name;
 
 							// A fixed array: "[<size>]" after its name.
 							this_member->array_size = parse_member_array_size(_tokenizer, struct_name, this_member->name);
@@ -1493,8 +1510,26 @@ generate_meta_enum_for_reflected()
 	printf("\n");
 }
 
+internal_f meta_node*
+find_declared_struct(char *name, bool b_by_word);
+
+/** The number of a class of asset, by its name (0 = any, 0): one that is declared here has this side's; the rest are the engine's (is_asset_class). */
 internal_f void
-generate_member_definition_for_reflected()
+print_asset_type(char *asset_name, u32 side)
+{
+	if(!asset_name)
+	{
+		printf("0");
+		return;
+	}
+	meta_node *declared = find_declared_struct(asset_name, true);
+	bool b_game = declared && (declared->declared_kind == DeclaredKind_DataAsset) && (side == DeclaredSide_Game);
+	printf("%s%s", b_game ? "GameType_" : "AssetType_", asset_name);
+}
+
+/// side: enum_declared_side, whose numbers the classes of asset have
+internal_f void
+generate_member_definition_for_reflected(u32 side)
 {
 	if(!first_meta_node)
 	{
@@ -1544,7 +1579,7 @@ generate_member_definition_for_reflected()
 			if(member_has_flag(member_idx, MemberFlag_IsEnumField))
 			{
 				// An enum's field: its value goes where a member's offset would.
-				printf("{\"%s\", MetaType_%s, %i, %s, 0}, \n",
+				printf("{\"%s\", MetaType_%s, %i, %s, 0, 0}, \n",
 					   member_idx->name,
 					   member_idx->type,
 					   member_node_idx,
@@ -1553,7 +1588,7 @@ generate_member_definition_for_reflected()
 			else if(member_has_flag(member_idx, MemberFlag_IsArray))
 			{
 				// A fixed array: how many fit, by the compiler (whatever its brackets say: a number, a constant, a size of the file).
-				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, (u32)(sizeof(((%s*)0)->%s) / sizeof(((%s*)0)->%s[0]))}, \n",
+				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, (u32)(sizeof(((%s*)0)->%s) / sizeof(((%s*)0)->%s[0])), ",
 					   member_idx->name,
 					   member_idx->type,
 					   node_idx->name,
@@ -1563,15 +1598,19 @@ generate_member_definition_for_reflected()
 					   member_idx->name,
 					   node_idx->name,
 					   member_idx->name);
+				print_asset_type(member_idx->asset_name, side);
+				printf("}, \n");
 			}
 			else
 			{
-				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, 0}, \n",
+				printf("{\"%s\", MetaType_%s, OFFSET_OF(%s, %s), %s, 0, ",
 					   member_idx->name,
 					   member_idx->type,
 					   node_idx->name,
 					   member_idx->name,
 					   member_flags_string[0] != 0 ? member_flags_string : "0");
+				print_asset_type(member_idx->asset_name, side);
+				printf("}, \n");
 			}
 			
 		}
@@ -1959,7 +1998,7 @@ parse_function(tokenizer *_tokenizer, char *file_begin, char *macro_at)
 		{
 			if(!parse_function_assets(_tokenizer, function))
 			{
-				report_error(tokenizer_place(_tokenizer), (char*)"Assets= is a list of parameters and their Data Asset: Assets=(dialog=Dialog)");
+				report_error(tokenizer_place(_tokenizer), (char*)"Assets= is a list of parameters and their class of asset: Assets=(dialog=Dialog)");
 				return;
 			}
 		}
@@ -2431,7 +2470,7 @@ add_loaded_parameter(function_node *function, given_node *given, meta_node *asse
 	*member = {};
 	member->type = function->b_event ? (char*)"object_handle_t" : (char*)"soft_asset_t";
 	member->name = given->name;
-	member->asset_class = asset_class;
+	member->asset_name = asset_class->declared_name;
 
 	// The members are still backwards: after the values, before the ones like it that were added already.
 	member_node **link = &function->parameters->member;
@@ -2447,6 +2486,63 @@ add_loaded_parameter(function_node *function, given_node *given, meta_node *asse
 	++function->loaded_count;
 }
 
+/** Whether there is a class of asset called like this: a MY_STRUCT(DataAsset=...), or one of the engine's (the names of enum_asset_type, that both
+ * passes read). */
+internal_f bool
+is_asset_class(char *name)
+{
+	meta_node *declared = find_declared_struct(name, true);
+	if(declared && (declared->declared_kind == DeclaredKind_DataAsset))
+	{
+		return true;
+	}
+	char number[128];
+	snprintf(number, sizeof(number), "AssetType_%s", name);
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		for(member_node *member = (strcmp(node->name, "enum_asset_type") == 0) ? node->member : 0;
+			member;
+			member = member->next)
+		{
+			if((strcmp(member->name, number) == 0) && (strcmp(name, "None") != 0) && (strcmp(name, "Num") != 0))
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/** What Asset= says of the members of the structs: of a soft_asset_t, and a class there is. Before the functions, that add structs of their own. */
+internal_f void
+check_member_assets()
+{
+	for(meta_node *node = first_parsed_meta_node();
+		node;
+		node = node->next)
+	{
+		for(member_node *member = node->member;
+			member;
+			member = member->next)
+		{
+			if(!member->asset_name)
+			{
+				continue;
+			}
+			if((strcmp(member->type, "soft_asset_t") != 0) || (member->flags & MemberFlag_IsPointer))
+			{
+				report_error(member->place, (char*)"%s::%s: Asset= is for a soft_asset_t", node->name, member->name);
+			}
+			else if(!is_asset_class(member->asset_name))
+			{
+				report_error(member->place, (char*)"%s::%s: there is no class of asset called %s", node->name, member->name, member->asset_name);
+			}
+		}
+	}
+}
+
 /** What Assets= says, put in its parameters. */
 internal_f void
 check_function_assets(function_node *function)
@@ -2460,18 +2556,17 @@ check_function_assets(function_node *function)
 		{
 			member = member->next;
 		}
-		meta_node *asset_class = find_declared_struct(asset->class_name, true);
-		if(!member || (strcmp(member->type, "soft_asset_t") != 0) || member->asset_class)
+		if(!member || (strcmp(member->type, "soft_asset_t") != 0) || member->asset_name)
 		{
 			report_error(function->place, (char*)"%s: Assets= says %s, and it has no soft_asset_t called that", function->name, asset->parameter);
 		}
-		else if(!asset_class || (asset_class->declared_kind != DeclaredKind_DataAsset))
+		else if(!is_asset_class(asset->class_name))
 		{
-			report_error(function->place, (char*)"%s: there is no Data Asset called %s", function->name, asset->class_name);
+			report_error(function->place, (char*)"%s: there is no class of asset called %s", function->name, asset->class_name);
 		}
 		else
 		{
-			member->asset_class = asset_class;
+			member->asset_name = asset->class_name;
 		}
 	}
 }
@@ -3097,15 +3192,16 @@ generate_functions_table(u32 side)
 			member;
 			member = member->next)
 		{
-			b_classes = b_classes || member->asset_class;
+			b_classes = b_classes || member->asset_name;
 		}
 		printf("{");
 		for(member_node *member = b_classes ? function->parameters->member : 0;
 			member;
 			member = member->next)
 		{
-			char *prefix = (side == DeclaredSide_Engine) ? (char*)"AssetType_" : (char*)"GameType_";
-			printf(" %s%s%s", member->asset_class ? prefix : "0", member->asset_class ? member->asset_class->declared_name : "", member->next ? "," : " ");
+			printf(" ");
+			print_asset_type(member->asset_name, side);
+			printf(member->next ? "," : " ");
 		}
 		printf("}, %u, ", function->loaded_count);
 		if(function->b_event || (side != DeclaredSide_Engine))

@@ -57,6 +57,7 @@ struct member_definition
 	u32 offset;
 	u32 flags;        // member_flag
 	u32 array_count;  // only with MemberFlag_IsArray: how many elements fit (cards[8]: 8), each of meta_type, one after another
+	u32 asset_type;   // the only class of asset its soft_asset_t can be, MY_PROPERTY(Asset=Sound); 0 = any
 };
 
 typedef void (*printer_fn)(char*, void*);
